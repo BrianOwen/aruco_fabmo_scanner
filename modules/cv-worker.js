@@ -459,29 +459,24 @@ async function handleExtractContours(payload) {
 
 // --- Geometry helpers ---------------------------------------------------
 
-// Intersect line through p1-p2 with line through p3-p4. Returns null when
-// lines are parallel.
-function lineIntersect(p1, p2, p3, p4) {
-  const x1 = p1[0], y1 = p1[1];
-  const x2 = p2[0], y2 = p2[1];
-  const x3 = p3[0], y3 = p3[1];
-  const x4 = p4[0], y4 = p4[1];
-  const denom = (x1 - x2) * (y3 - y4) - (y1 - y2) * (x3 - x4);
-  if (Math.abs(denom) < 1e-9) return null;
-  const t = ((x1 - x3) * (y3 - y4) - (y1 - y3) * (x3 - x4)) / denom;
-  return [x1 + t * (x2 - x1), y1 + t * (y2 - y1)];
-}
-
 // Collapse edges shorter than minLen by extending the two adjacent edges
-// to their intersection — exactly what the user asked for: "if shorter
-// we can just bump the straight line out a bit". When neighbors are
-// near-parallel (intersection far away), fall back to the midpoint of
-// the short edge so we don't create a spike.
+// until they meet — "bump the straight line out to absorb the feature".
+//
+// For polygon traversal prev → a → b → next, we want the intersection
+// of (line through prev-a, extended past a) with (line through b-next,
+// extended back past b). Parameterising:
+//
+//   L1(t1) = prev + t1·(a - prev),  forward extension means t1 > 1
+//   L2(t2) = b    + t2·(next - b),  backward extension means t2 < 0
+//
+// Any intersection that violates these inequalities lies in the wrong
+// direction and would create a self-intersecting spike (this was the
+// bug). We also distance-cap so that near-parallel neighbors (where the
+// "true" meeting point is far away) fall back to the midpoint of a-b.
 function collapseShortEdges(points, minLen) {
   if (!points || points.length < 4 || minLen <= 0) return points;
   let pts = points.slice();
-  const farCap = minLen * 8;          // reject runaway intersections
-  let safety = pts.length * 4;        // bound the pass count
+  let safety = pts.length * 4;
 
   while (safety-- > 0 && pts.length >= 4) {
     const N = pts.length;
@@ -499,16 +494,30 @@ function collapseShortEdges(points, minLen) {
     const next = pts[(minIdx + 2) % N];
 
     const mid = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
-    const ix = lineIntersect(prev, a, b, next);
     let merged = mid;
-    if (ix && Number.isFinite(ix[0]) && Number.isFinite(ix[1])) {
-      const dToMid = Math.hypot(ix[0] - mid[0], ix[1] - mid[1]);
-      if (dToMid <= farCap) merged = ix;
+
+    // Cap the extension proportional to the gap being closed, not to
+    // the threshold setting: a 0.1 mm gap shouldn't be allowed to push
+    // the merged vertex 15 mm away just because minLen is 15 mm. The
+    // 0.5 mm floor handles near-zero edges so we still find a useful
+    // intersection at moderate angles.
+    const farCap = Math.max(minD * 2, 0.5);
+
+    const d1x = a[0] - prev[0], d1y = a[1] - prev[1];
+    const d2x = next[0] - b[0], d2y = next[1] - b[1];
+    const det = d1y * d2x - d1x * d2y;
+    if (Math.abs(det) > 1e-9) {
+      const rx = b[0] - prev[0], ry = b[1] - prev[1];
+      const t1 = (d2x * ry - d2y * rx) / det;
+      const t2 = (d1x * ry - d1y * rx) / det;
+      if (t1 > 1 && t2 < 0) {
+        const ix = [prev[0] + t1 * d1x, prev[1] + t1 * d1y];
+        const dToA = Math.hypot(ix[0] - a[0], ix[1] - a[1]);
+        const dToB = Math.hypot(ix[0] - b[0], ix[1] - b[1]);
+        if (dToA <= farCap && dToB <= farCap) merged = ix;
+      }
     }
 
-    // Replace the two vertices a, b with the merged point. Wrap-around
-    // case: minIdx is the last index — drop pts[N-1] and pts[0], unshift
-    // merged.
     if (minIdx + 1 < N) {
       pts.splice(minIdx, 2, merged);
     } else {
