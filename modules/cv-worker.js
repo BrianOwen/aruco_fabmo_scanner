@@ -16,6 +16,10 @@ self.Module = {
 
 self.importScripts(OPENCV_BASE + 'opencv.js');
 
+// clipper-lib provides polygon offsetting for the toolpath generator.
+// Pure JS (~70 KB), no WASM, exposes the global ClipperLib.
+self.importScripts('https://cdn.jsdelivr.net/npm/clipper-lib@6.4.2/clipper.js');
+
 const cvReady = new Promise((resolve, reject) => {
   const start = Date.now();
   const check = () => {
@@ -279,6 +283,7 @@ function rectify(srcMat, configs, options) {
 // pixels across the worker boundary.
 
 let lastRectified = null; // { mat: cv.Mat (RGBA), dpi, frameName, mmPerPx }
+let lastTrace = null;     // last extractContours result; cached for toolpath gen
 
 function disposeLastRectified() {
   if (lastRectified) {
@@ -439,7 +444,58 @@ function extractContours(params) {
 }
 
 async function handleExtractContours(payload) {
-  return extractContours(payload);
+  const result = extractContours(payload);
+  lastTrace = result;
+  return result;
+}
+
+// --- Toolpath generation (polygon offset) -------------------------------
+
+function generateToolpath({ toolDiameterMm }) {
+  if (!lastTrace) throw new Error('No trace yet — run extractContours first.');
+  if (!toolDiameterMm || toolDiameterMm <= 0) {
+    return { paths: [], inputCount: lastTrace.contours.length, outputCount: 0 };
+  }
+
+  // clipper works in integer coordinates; scale mm × 1000 → micrometers.
+  const SCALE = 1000;
+  const radiusScaled = (toolDiameterMm / 2) * SCALE;
+  const arcTolScaled = 0.05 * SCALE; // 0.05 mm arc-approximation tolerance
+
+  const inputPaths = [];
+  for (const c of lastTrace.contours) {
+    if (c.points.length < 3) continue;
+    inputPaths.push(c.points.map(p => ({
+      X: Math.round(p[0] * SCALE),
+      Y: Math.round(p[1] * SCALE),
+    })));
+  }
+
+  const co = new ClipperLib.ClipperOffset(2.0, arcTolScaled);
+  co.AddPaths(inputPaths, ClipperLib.JoinType.jtRound, ClipperLib.EndType.etClosedPolygon);
+
+  // Negative delta = inward offset. The cutter centerline runs at
+  // (silhouette − tool_radius), so the resulting pocket equals the
+  // original silhouette.
+  const solution = new ClipperLib.Paths();
+  co.Execute(solution, -radiusScaled);
+
+  const paths = [];
+  for (const p of solution) {
+    if (!p || p.length < 2) continue;
+    paths.push({ points: p.map(pt => [pt.X / SCALE, pt.Y / SCALE]) });
+  }
+
+  return {
+    paths,
+    inputCount: inputPaths.length,
+    outputCount: paths.length,
+    toolDiameterMm,
+  };
+}
+
+async function handleGenerateToolpath(payload) {
+  return generateToolpath(payload);
 }
 
 self.onmessage = async (e) => {
@@ -457,6 +513,11 @@ self.onmessage = async (e) => {
     }
     if (type === 'extractContours') {
       const result = await handleExtractContours(payload);
+      self.postMessage({ id, ok: true, result });
+      return;
+    }
+    if (type === 'generateToolpath') {
+      const result = await handleGenerateToolpath(payload);
       self.postMessage({ id, ok: true, result });
       return;
     }

@@ -18,6 +18,7 @@ const state = {
   srcDisplay: null,         // HTMLImageElement or HTMLCanvasElement
   result: null,             // { imageData, dpi, frameName, detection }
   trace: null,              // { contours, widthMm, heightMm, otsuValue, appliedThresh }
+  toolpath: null,           // { paths, inputCount, outputCount, toolDiameterMm }
   cameraStream: null,
 };
 
@@ -101,10 +102,13 @@ async function callWorker(type, payload, transfer = []) {
 function disposeResult() {
   state.result = null;
   state.trace = null;
+  state.toolpath = null;
   $('downloadBtn').disabled = true;
   $('downloadSvgBtn').disabled = true;
   $('traceSection').classList.add('hidden');
   $('traceInfo').classList.add('hidden');
+  $('toolpathSection').classList.add('hidden');
+  $('toolpathInfo').classList.add('hidden');
 }
 
 async function setSourceFromImageElement(el) {
@@ -263,7 +267,25 @@ function drawPreview() {
     ctx.stroke();
   }
 
-  // (toolpath layer goes here in a follow-up — drawn in red over the same canvas)
+  // Toolpath layer (drawn over contours in red, dashed so it reads as a
+  // motion path rather than additional geometry).
+  if (state.toolpath?.paths?.length) {
+    ctx.strokeStyle = 'rgba(220, 60, 60, 0.95)';
+    ctx.lineWidth = Math.max(1.5, canvas.width / 1500);
+    ctx.setLineDash([Math.max(6, canvas.width / 250), Math.max(4, canvas.width / 350)]);
+    for (const p of state.toolpath.paths) {
+      if (p.points.length < 2) continue;
+      ctx.beginPath();
+      for (let i = 0; i < p.points.length; i++) {
+        const px = p.points[i][0] * pxPerMm;
+        const py = p.points[i][1] * pxPerMm;
+        if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+      }
+      ctx.closePath();
+      ctx.stroke();
+    }
+    ctx.setLineDash([]);
+  }
 }
 
 // --- Run -----------------------------------------------------------------
@@ -314,10 +336,11 @@ async function run() {
     $('downloadBtn').disabled = false;
     setStatus(`Rectified at ${result.dpi} DPI`);
 
-    // Reveal the trace section and kick off an initial trace using current
-    // slider values. The view stays on Rectified so the user can verify
-    // rectification first, then switch to Trace when they're ready.
+    // Reveal the trace + toolpath sections and kick off an initial trace
+    // using current slider values. The view stays on Rectified so the user
+    // can verify rectification first, then switch to Trace/Preview.
     $('traceSection').classList.remove('hidden');
+    $('toolpathSection').classList.remove('hidden');
     runTrace();
   } catch (err) {
     console.error(err);
@@ -362,7 +385,8 @@ async function runTrace() {
     state.trace = trace;
 
     drawTraceOverlay();
-    drawPreview();
+    // drawPreview is called from runToolpath below (which always runs after
+    // trace), so the preview draws contours + toolpath in a single pass.
     const totalAreaMm2 = trace.contours.reduce((s, c) => s + c.areaMm2, 0);
     $('traceInfo').classList.remove('hidden');
     $('traceInfo').textContent =
@@ -370,6 +394,7 @@ async function runTrace() {
       `Otsu thr:    ${trace.otsuValue}  (applied ${trace.appliedThresh})\n` +
       `Total area:  ${Math.round(totalAreaMm2)} mm²`;
     $('downloadSvgBtn').disabled = trace.contours.length === 0;
+    await runToolpath();
   } catch (err) {
     console.error(err);
     $('traceInfo').classList.remove('hidden');
@@ -381,6 +406,43 @@ async function runTrace() {
       traceQueued = false;
       scheduleTrace();
     }
+  }
+}
+
+// --- Toolpath ------------------------------------------------------------
+
+let toolpathDebounceTimer = null;
+
+function scheduleToolpath() {
+  clearTimeout(toolpathDebounceTimer);
+  toolpathDebounceTimer = setTimeout(runToolpath, 120);
+}
+
+async function runToolpath() {
+  if (!state.trace) return;
+  const dia = parseFloat($('toolDiameterMm').value);
+  if (!dia || dia <= 0) {
+    state.toolpath = null;
+    $('toolpathInfo').classList.add('hidden');
+    drawPreview();
+    return;
+  }
+  try {
+    const result = await callWorker('generateToolpath', { toolDiameterMm: dia });
+    state.toolpath = result;
+    $('toolpathInfo').classList.remove('hidden');
+    const skipped = result.inputCount - result.outputCount;
+    $('toolpathInfo').textContent =
+      `Tool ⌀:  ${dia} mm\n` +
+      `Paths:   ${result.outputCount} of ${result.inputCount}` +
+      (skipped > 0 ? `  (${skipped} contour${skipped > 1 ? 's' : ''} too small)` : '');
+    drawPreview();
+  } catch (err) {
+    console.error(err);
+    state.toolpath = null;
+    $('toolpathInfo').classList.remove('hidden');
+    $('toolpathInfo').textContent = `Toolpath error: ${err.message}`;
+    drawPreview();
   }
 }
 
@@ -620,6 +682,7 @@ function wireTraceControls() {
     $(id).addEventListener('input', scheduleTrace);
   }
   $('downloadSvgBtn').addEventListener('click', downloadSvg);
+  $('toolDiameterMm').addEventListener('input', scheduleToolpath);
 }
 
 // --- Boot ---------------------------------------------------------------

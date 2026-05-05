@@ -80,7 +80,7 @@
       <div class="sb-brand">
         <a href="/"><img src="../ui_testbed/SBLogo Crop.png" alt="ShopBot Labs" class="sidebar-logo sb-brand-logo"></a>
         <span class="sb-brand-name">ArUco Scanner</span>
-        <span class="app-version">v0.10</span>
+        <span class="app-version">v0.11</span>
       </div>
     </div>
 
@@ -195,6 +195,20 @@
       <div class="button-row">
         <button id="downloadSvgBtn" class="sb-btn-output" disabled>Download SVG</button>
       </div>
+    </section>
+
+    <!-- Toolpath Section -->
+    <section class="control-section sb-section hidden" id="toolpathSection">
+      <h2 class="sb-section-title">Toolpath</h2>
+      <div class="input-grid">
+        <label>Tool ⌀:</label>
+        <div class="input-with-unit">
+          <input type="number" id="toolDiameterMm" min="0" max="50" step="0.5" value="6.35">
+          <span>mm</span>
+        </div>
+      </div>
+      <div id="toolpathInfo" class="info-block hidden"></div>
+      <p class="sb-hint">Inside-offset profile (cutter centerline). Set to 0 to hide.</p>
     </section>
   </div>
 
