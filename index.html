@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ArUco Frame Scanner - ShopBot Labs</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="stylesheet" href="../ui_testbed/themes/tokens.css">
+  <link rel="stylesheet" href="../ui_testbed/themes/components.css">
+  <link rel="stylesheet" href="../ui_testbed/themes/theme-picker.css">
+  <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="theme-bridge.css">
+  <script async src="https://cdn.jsdelivr.net/npm/@techstark/opencv-js@4.10.0-release.1/dist/opencv.js"></script>
+  <script src="/shared/fabmo-bridge.js"></script>
+</head>
+<body>
+
+  <!-- Top bar auto-injected by theme-picker.js -->
+
+  <!-- Left Sidebar -->
+  <div id="sidebar">
+    <div class="sidebar-header sb-header">
+      <div class="sb-brand">
+        <a href="/"><img src="../ui_testbed/SBLogo Crop.png" alt="ShopBot Labs" class="sidebar-logo sb-brand-logo"></a>
+        <span class="sb-brand-name">ArUco Scanner</span>
+        <span class="app-version">v0.1</span>
+      </div>
+    </div>
+
+    <!-- Source Section -->
+    <section class="control-section sb-section">
+      <h2 class="sb-section-title">Source</h2>
+      <div class="source-tabs sb-toggle">
+        <button class="src-tab sb-toggle-btn active" data-src="file">File</button>
+        <button class="src-tab sb-toggle-btn" data-src="camera">Camera</button>
+      </div>
+
+      <div id="srcFile" class="src-panel">
+        <div id="dropZone" class="drop-zone">
+          <p>Drag & drop a photo</p>
+          <p class="drop-zone-or">or</p>
+          <label class="file-input-label">
+            Browse Files
+            <input type="file" id="fileInput" accept="image/*" hidden>
+          </label>
+        </div>
+        <div class="example-row">
+          <button id="loadExampleBtn" class="sb-btn-secondary" type="button">Load Example</button>
+        </div>
+      </div>
+
+      <div id="srcCamera" class="src-panel hidden">
+        <video id="camVideo" playsinline muted></video>
+        <div class="input-grid">
+          <label>Camera:</label>
+          <select id="camSelect"></select>
+        </div>
+        <div class="button-row">
+          <button id="camStartBtn" class="sb-btn-action" type="button">Start</button>
+          <button id="camCaptureBtn" class="sb-btn-action" type="button" disabled>Capture</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Frame Section -->
+    <section class="control-section sb-section">
+      <h2 class="sb-section-title">Frame</h2>
+      <div class="input-grid">
+        <label>Size:</label>
+        <select id="frameSelect">
+          <option value="auto" selected>Auto-detect</option>
+          <option value="small">Small (150 &times; 230 mm)</option>
+          <option value="medium">Medium (210 &times; 290 mm)</option>
+          <option value="large">Large</option>
+        </select>
+
+        <label class="checkbox-label">
+          <input type="checkbox" id="refineCorners" checked> Refine corners
+        </label>
+        <div></div>
+
+        <label>Manual DPI:</label>
+        <div class="input-with-unit">
+          <input type="number" id="manualDpi" placeholder="auto" min="50" max="2400" step="1">
+          <span></span>
+        </div>
+      </div>
+      <p class="sb-hint">Print frame templates from <code>vendor/aruco-frame/design/</code>.</p>
+    </section>
+
+    <!-- Run Section -->
+    <section class="control-section sb-section">
+      <h2 class="sb-section-title">Rectify</h2>
+      <div class="button-row">
+        <button id="runBtn" class="sb-btn-action" disabled>Detect & Rectify</button>
+      </div>
+      <div id="runInfo" class="info-block hidden"></div>
+      <div class="button-row">
+        <button id="downloadBtn" class="sb-btn-output" disabled>Download PNG</button>
+      </div>
+    </section>
+  </div>
+
+  <!-- Main Canvas Area -->
+  <div id="canvasContainer">
+    <div id="viewTabs" class="view-tabs">
+      <button class="view-tab active" data-view="input">Input</button>
+      <button class="view-tab" data-view="detect">Detection</button>
+      <button class="view-tab" data-view="output">Rectified</button>
+    </div>
+    <canvas id="inputCanvas" class="view-canvas"></canvas>
+    <canvas id="detectCanvas" class="view-canvas hidden"></canvas>
+    <canvas id="outputCanvas" class="view-canvas hidden"></canvas>
+    <div id="statusBar">
+      <span id="statusText">Loading OpenCV.js…</span>
+    </div>
+  </div>
+
+  <!-- Loading Overlay -->
+  <div id="loadingOverlay" class="hidden">
+    <div class="spinner"></div>
+    <p id="loadingText">Working…</p>
+  </div>
+
+  <script type="module" src="main.js"></script>
+  <script type="module">
+    import { initThemePicker } from '../ui_testbed/themes/theme-picker.js';
+    initThemePicker();
+  </script>
+</body>
+</html>

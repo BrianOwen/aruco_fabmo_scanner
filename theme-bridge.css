@@ -1,0 +1,47 @@
+/*
+ * Theme bridge.
+ * Per workspace convention, all rules use body[class*="theme-"]
+ * so they win specificity over component defaults but only inside a themed body.
+ */
+
+body[class*="theme-"] #sidebar {
+  background: var(--bg-sidebar);
+  color: var(--text-primary);
+}
+
+body[class*="theme-"] .sb-section-title {
+  color: var(--text-primary);
+}
+
+body[class*="theme-"] .sb-btn-action:not(:disabled) {
+  background: var(--accent-color);
+  border-color: var(--accent-color);
+  color: var(--accent-fg, white);
+}
+
+body[class*="theme-"] .sb-btn-output:not(:disabled) {
+  background: var(--success-color, var(--accent-color));
+  border-color: var(--success-color, var(--accent-color));
+}
+
+body[class*="theme-"] .src-tab.active {
+  background: var(--accent-color);
+  border-color: var(--accent-color);
+  color: var(--accent-fg, white);
+}
+
+body[class*="theme-"] .view-tab.active {
+  border-bottom-color: var(--accent-color);
+}
+
+body[class*="theme-"] .drop-zone.drag-over {
+  border-color: var(--accent-color);
+}
+
+body[class*="theme-"] #canvasContainer {
+  background: var(--bg-app);
+}
+
+body[class*="theme-"] .view-canvas {
+  background: var(--bg-canvas, #111);
+}
