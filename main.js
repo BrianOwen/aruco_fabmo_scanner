@@ -1,22 +1,22 @@
 // ArUco Frame Scanner — entry point.
 // Pure HTML/JS app following v_engraver / pcb_miller pattern.
-// Detection + rectification logic ported from Quentin Bolsee's aruco-frame
-// (MIT CBA, MIT License). See vendor/aruco-frame/UPSTREAM_README.md.
+//
+// All OpenCV.js work lives in modules/cv-worker.js (a Web Worker) so the
+// main thread never touches cv. The page stays responsive throughout
+// loading, WASM compilation, detection, and rectification.
 
 import {
   loadImageFromFile, loadImageFromUrl,
   listCameras, startCamera, stopCamera, captureVideoFrame,
 } from './modules/source.js';
-import { loadFrameConfigs, rectify } from './modules/rectify.js';
 
 const EXAMPLE_URL = './vendor/aruco-frame/example/raspi.jpg';
+const VENDOR_BASE = './vendor/aruco-frame/config';
 
 const state = {
-  cv: null,
   configs: null,
-  srcMat: null,             // current input as cv.Mat
-  srcDisplay: null,         // HTMLImageElement or HTMLCanvasElement for re-drawing
-  result: null,             // { mat, dpi, frameName, detection }
+  srcDisplay: null,         // HTMLImageElement or HTMLCanvasElement
+  result: null,             // { imageData, dpi, frameName, detection }
   cameraStream: null,
 };
 
@@ -28,86 +28,97 @@ const showLoading = (msg) => {
 };
 const hideLoading = () => $('loadingOverlay').classList.add('hidden');
 
-// --- OpenCV.js bootstrap -------------------------------------------------
-// Loaded lazily on first use. Eager loading at boot can stall the main thread
-// for many seconds during WASM compilation on lower-spec devices.
+// --- Frame configs (tiny JSON, fine to fetch from the main thread) ------
 
-const OPENCV_URL = 'https://cdn.jsdelivr.net/npm/@techstark/opencv-js@4.10.0-release.1/dist/opencv.js';
-let openCvPromise = null;
+async function loadFrameConfigs() {
+  const indexRes = await fetch(`${VENDOR_BASE}/config.json`);
+  if (!indexRes.ok) throw new Error(`config.json: ${indexRes.status}`);
+  const index = await indexRes.json();
+  const out = {};
+  for (const [name, rel] of Object.entries(index)) {
+    const file = rel.replace(/^\.\//, '');
+    const r = await fetch(`${VENDOR_BASE}/${file}`);
+    if (!r.ok) throw new Error(`${file}: ${r.status}`);
+    out[name] = await r.json();
+  }
+  return out;
+}
 
-function ensureOpenCV() {
-  if (openCvPromise) return openCvPromise;
-  setStatus('Loading OpenCV.js (~10 MB)…');
-  openCvPromise = new Promise((resolve, reject) => {
-    const script = document.createElement('script');
-    script.src = OPENCV_URL;
-    script.async = true;
-    script.onerror = () => reject(new Error('Failed to download OpenCV.js'));
-    script.onload = () => {
-      // Module is loaded but the WASM runtime may still be initializing.
-      const start = performance.now();
-      const check = () => {
-        if (typeof cv !== 'undefined' && cv.Mat) {
-          state.cv = cv;
-          resolve(cv);
-          return;
-        }
-        if (typeof cv !== 'undefined' && typeof cv.then === 'function') {
-          // Some builds expose a Promise on the global.
-          cv.then((real) => { state.cv = real; resolve(real); }, reject);
-          return;
-        }
-        if (performance.now() - start > 60000) {
-          reject(new Error('OpenCV.js loaded but never initialized'));
-          return;
-        }
-        setTimeout(check, 50);
-      };
-      // Hook the standard Emscripten init callback if available, plus poll.
-      if (typeof cv !== 'undefined' && 'onRuntimeInitialized' in cv) {
-        const prior = cv.onRuntimeInitialized;
-        cv.onRuntimeInitialized = () => { try { prior?.(); } catch {} check(); };
-      }
-      check();
+// --- Worker plumbing -----------------------------------------------------
+
+let workerPromise = null;
+let workerInstance = null;
+let nextMsgId = 0;
+const pending = new Map();
+
+function ensureWorker() {
+  if (workerPromise) return workerPromise;
+  workerPromise = new Promise((resolve, reject) => {
+    setStatus('Starting OpenCV worker (downloading ~10 MB)…');
+    let worker;
+    try {
+      worker = new Worker('./modules/cv-worker.js');
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    worker.onmessage = (e) => {
+      const { id, ok, result, error } = e.data || {};
+      const p = pending.get(id);
+      if (!p) return;
+      pending.delete(id);
+      if (ok) p.resolve(result);
+      else p.reject(new Error(error || 'Worker error'));
     };
-    document.head.appendChild(script);
+    worker.onerror = (e) => {
+      const msg = `Worker error: ${e.message || ''} ${e.filename ? `@ ${e.filename}:${e.lineno}` : ''}`.trim();
+      reject(new Error(msg));
+    };
+    // Ping to confirm OpenCV inside the worker is ready.
+    callWorkerVia(worker, 'ping', {})
+      .then(() => { workerInstance = worker; resolve(worker); })
+      .catch(reject);
   });
-  return openCvPromise;
+  return workerPromise;
+}
+
+function callWorkerVia(worker, type, payload, transfer = []) {
+  return new Promise((resolve, reject) => {
+    const id = ++nextMsgId;
+    pending.set(id, { resolve, reject });
+    worker.postMessage({ id, type, payload }, transfer);
+  });
+}
+
+async function callWorker(type, payload, transfer = []) {
+  const worker = await ensureWorker();
+  return callWorkerVia(worker, type, payload, transfer);
 }
 
 // --- Source pipeline -----------------------------------------------------
 
-function disposeSrcMat() {
-  if (state.srcMat) { state.srcMat.delete(); state.srcMat = null; }
-}
 function disposeResult() {
-  if (state.result?.mat) state.result.mat.delete();
   state.result = null;
   $('downloadBtn').disabled = true;
 }
 
 async function setSourceFromImageElement(el) {
-  disposeSrcMat();
   disposeResult();
   state.srcDisplay = el;
-  // Show the input immediately even if OpenCV hasn't loaded yet.
   drawToCanvas($('inputCanvas'), el);
   switchView('input');
-  await ensureOpenCV();
-  state.srcMat = state.cv.imread(el);
   $('runBtn').disabled = false;
-  setStatus(`Loaded ${state.srcMat.cols} × ${state.srcMat.rows}`);
+  const w = el.naturalWidth || el.width;
+  const h = el.naturalHeight || el.height;
+  setStatus(`Loaded ${w} × ${h}`);
 }
 
 function drawToCanvas(canvas, source) {
-  // Source can be HTMLImageElement, HTMLCanvasElement, or { width,height,data } (cv.imshow path)
-  const w = source.width || source.cols;
-  const h = source.height || source.rows;
+  const w = source.naturalWidth || source.width;
+  const h = source.naturalHeight || source.height;
   canvas.width = w;
   canvas.height = h;
-  if (source instanceof HTMLImageElement || source instanceof HTMLCanvasElement) {
-    canvas.getContext('2d').drawImage(source, 0, 0);
-  }
+  canvas.getContext('2d').drawImage(source, 0, 0);
 }
 
 // --- View switching ------------------------------------------------------
@@ -130,7 +141,6 @@ function drawDetectionOverlay() {
   const ctx = canvas.getContext('2d');
   const { detection } = state.result;
 
-  // Aruco quad
   ctx.strokeStyle = 'rgba(255, 200, 0, 0.9)';
   ctx.lineWidth = Math.max(2, canvas.width / 600);
   ctx.beginPath();
@@ -146,7 +156,6 @@ function drawDetectionOverlay() {
     ctx.fill();
   }
 
-  // Refined corners
   if (detection.cornerUV) {
     ctx.fillStyle = 'rgba(80, 160, 255, 0.9)';
     for (const [x, y] of detection.cornerUV) {
@@ -158,8 +167,12 @@ function drawDetectionOverlay() {
 }
 
 function drawRectified() {
-  if (!state.result?.mat) return;
-  state.cv.imshow('outputCanvas', state.result.mat);
+  if (!state.result) return;
+  const canvas = $('outputCanvas');
+  const { imageData } = state.result;
+  canvas.width = imageData.width;
+  canvas.height = imageData.height;
+  canvas.getContext('2d').putImageData(imageData, 0, 0);
 }
 
 // --- Run -----------------------------------------------------------------
@@ -167,21 +180,26 @@ function drawRectified() {
 async function run() {
   if (!state.srcDisplay) return;
   showLoading('Detecting & rectifying…');
-  await new Promise(r => setTimeout(r, 0)); // let DOM update
+  await new Promise(r => setTimeout(r, 0));
 
   try {
-    await ensureOpenCV();
-    if (!state.srcMat) state.srcMat = state.cv.imread(state.srcDisplay);
     if (!state.configs) state.configs = await loadFrameConfigs();
     disposeResult();
+
     const requestedFrame = $('frameSelect').value;
     const refine = $('refineCorners').checked;
     const manualDpiVal = $('manualDpi').value;
     const manualDpi = manualDpiVal ? parseInt(manualDpiVal, 10) : null;
 
-    const result = rectify(state.cv, state.srcMat, state.configs, {
-      requestedFrame, refine, manualDpi,
-    });
+    // createImageBitmap on HTMLImageElement / HTMLCanvasElement returns a
+    // transferable image. Sending it to the worker avoids a pixel copy.
+    const bitmap = await createImageBitmap(state.srcDisplay);
+
+    const result = await callWorker(
+      'rectify',
+      { imageBitmap: bitmap, configs: state.configs, options: { requestedFrame, refine, manualDpi } },
+      [bitmap]
+    );
     state.result = result;
 
     drawDetectionOverlay();
@@ -196,7 +214,7 @@ async function run() {
     $('runInfo').textContent =
       `Frame: ${result.frameName}\n` +
       `DPI:   ${result.dpi}\n` +
-      `Out:   ${result.mat.cols} × ${result.mat.rows} px\n` +
+      `Out:   ${result.imageData.width} × ${result.imageData.height} px\n` +
       `Size:  ${wMm.toFixed(1)} × ${hMm.toFixed(1)} mm`;
     $('downloadBtn').disabled = false;
     setStatus(`Rectified at ${result.dpi} DPI`);
@@ -213,7 +231,6 @@ async function run() {
 // --- PNG export with embedded DPI ---------------------------------------
 
 function crc32(bytes) {
-  // Standard CRC-32 (PNG polynomial 0xEDB88320), small inline impl.
   let table = crc32.table;
   if (!table) {
     table = new Uint32Array(256);
@@ -234,21 +251,19 @@ function u32be(n) {
 }
 
 function injectPhys(pngBytes, dpi) {
-  // Insert a pHYs chunk before the first IDAT.
   const ppm = Math.round(dpi / 0.0254);
   const typeAndData = new Uint8Array(4 + 9);
   typeAndData.set([0x70, 0x48, 0x59, 0x73]); // "pHYs"
   typeAndData.set(u32be(ppm), 4);
   typeAndData.set(u32be(ppm), 8);
-  typeAndData[12] = 1; // unit = meter
+  typeAndData[12] = 1;
   const crc = crc32(typeAndData);
 
   const chunk = new Uint8Array(4 + typeAndData.length + 4);
-  chunk.set(u32be(9), 0);                 // length of data only (= 9)
-  chunk.set(typeAndData, 4);              // type + data
+  chunk.set(u32be(9), 0);
+  chunk.set(typeAndData, 4);
   chunk.set(u32be(crc), 4 + typeAndData.length);
 
-  // Find first IDAT (4-byte length, then "IDAT").
   let idatStart = -1;
   for (let i = 8; i < pngBytes.length - 8; i++) {
     if (pngBytes[i + 4] === 0x49 && pngBytes[i + 5] === 0x44
@@ -256,11 +271,10 @@ function injectPhys(pngBytes, dpi) {
       idatStart = i;
       break;
     }
-    // Skip past this chunk: length(4) + type(4) + data(len) + crc(4)
     const len = (pngBytes[i] << 24) | (pngBytes[i + 1] << 16) | (pngBytes[i + 2] << 8) | pngBytes[i + 3];
-    i += 7 + len + 4; // -1 because the for-loop will ++; net +len+12
+    i += 7 + len + 4;
   }
-  if (idatStart < 0) return pngBytes; // no IDAT? give up gracefully
+  if (idatStart < 0) return pngBytes;
 
   const out = new Uint8Array(pngBytes.length + chunk.length);
   out.set(pngBytes.subarray(0, idatStart), 0);
@@ -372,7 +386,6 @@ function wireCameraSource() {
       const deviceId = $('camSelect').value || null;
       state.cameraStream = await startCamera($('camVideo'), deviceId);
       $('camCaptureBtn').disabled = false;
-      // Now that permission is granted, labels are available.
       refreshCameraList();
     } catch (err) {
       setStatus(`Camera error: ${err.message}`);
@@ -405,14 +418,22 @@ async function boot() {
   $('runBtn').addEventListener('click', run);
   $('downloadBtn').addEventListener('click', downloadResult);
 
-  // Frame configs are tiny JSON, fine to load eagerly.
   try {
     state.configs = await loadFrameConfigs();
-    const names = Object.keys(state.configs).join(', ');
-    setStatus(`Ready. Frames: ${names}. (OpenCV.js loads on first action.)`);
   } catch (err) {
     setStatus(`Config load failed: ${err.message}`);
+    return;
   }
+
+  setStatus('Ready. OpenCV worker will start in the background.');
+
+  // Pre-warm the worker so OpenCV is ready (or close to it) by the time
+  // the user clicks Run. Worker compiles WASM off the main thread, so
+  // the page stays responsive throughout.
+  ensureWorker().then(
+    () => setStatus('Ready. OpenCV worker ready.'),
+    (err) => setStatus(`OpenCV worker failed: ${err.message}`)
+  );
 }
 
 boot();

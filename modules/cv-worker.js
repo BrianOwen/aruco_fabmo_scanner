@@ -1,32 +1,34 @@
-// Detection + rectification pipeline.
-// Port of aruco-frame.py (Quentin Bolsee, MIT CBA, MIT License) to OpenCV.js.
-// See ../vendor/aruco-frame/UPSTREAM_README.md for the reference implementation.
+// Classic Web Worker — runs the entire OpenCV.js pipeline off the main thread.
+// Loading and WASM-compiling OpenCV.js on the main thread freezes the UI on
+// many devices (Chrome on Windows reproduced this); doing it here keeps the
+// page responsive throughout.
+//
+// Pipeline is the same JS port of aruco-frame.py used previously, just moved
+// into the worker so cv is only ever touched here.
 
-const VENDOR_BASE = './vendor/aruco-frame/config';
+self.importScripts('https://cdn.jsdelivr.net/npm/@techstark/opencv-js@4.10.0-release.1/dist/opencv.js');
 
-export async function loadFrameConfigs() {
-  const indexRes = await fetch(`${VENDOR_BASE}/config.json`);
-  if (!indexRes.ok) throw new Error(`config.json: ${indexRes.status}`);
-  const index = await indexRes.json();
-  const out = {};
-  for (const [name, rel] of Object.entries(index)) {
-    // rel is e.g. "./small.json" — strip leading "./"
-    const file = rel.replace(/^\.\//, '');
-    const r = await fetch(`${VENDOR_BASE}/${file}`);
-    if (!r.ok) throw new Error(`${file}: ${r.status}`);
-    out[name] = await r.json();
+const cvReady = new Promise((resolve, reject) => {
+  const start = Date.now();
+  const check = () => {
+    if (typeof cv !== 'undefined' && cv.Mat) return resolve();
+    if (Date.now() - start > 90000) return reject(new Error('OpenCV.js init timeout'));
+    setTimeout(check, 50);
+  };
+  if (typeof cv !== 'undefined' && 'onRuntimeInitialized' in cv) {
+    const prior = cv.onRuntimeInitialized;
+    cv.onRuntimeInitialized = () => { try { prior?.(); } catch (e) {} check(); };
   }
-  return out;
-}
+  check();
+});
 
-// --- ArUco detection -----------------------------------------------------
+// --- Pipeline helpers (port of aruco-frame.py) ---------------------------
 
-function detectArucoMarkers(cv, grayMat) {
+function detectArucoMarkers(grayMat) {
   const dict = cv.getPredefinedDictionary(cv.DICT_4X4_50);
   const params = new cv.aruco_DetectorParameters();
-  // Mirror upstream tuning. Some JS bindings don't expose every property; guard.
-  try { params.adaptiveThreshWinSizeMax = 40; } catch {}
-  try { params.useAruco3Detection = true; } catch {}
+  try { params.adaptiveThreshWinSizeMax = 40; } catch (e) {}
+  try { params.useAruco3Detection = true; } catch (e) {}
 
   const detector = new cv.aruco_ArucoDetector(dict, params);
   const corners = new cv.MatVector();
@@ -38,7 +40,6 @@ function detectArucoMarkers(cv, grayMat) {
   for (let i = 0; i < ids.rows; i++) {
     const id = ids.data32S[i];
     const m = corners.get(i);
-    // m is 1x4 CV_32FC2 — 8 floats: [x0,y0,x1,y1,x2,y2,x3,y3]
     const pts = [];
     for (let k = 0; k < 4; k++) pts.push([m.data32F[2 * k], m.data32F[2 * k + 1]]);
     byId.set(id, pts);
@@ -50,15 +51,13 @@ function detectArucoMarkers(cv, grayMat) {
   corners.delete();
   ids.delete();
   rejected.delete();
-
   return byId;
 }
 
-function identifyFrame(byId, configs, requested = 'auto') {
-  if (requested !== 'auto' && configs[requested]) {
+function identifyFrame(byId, configs, requested) {
+  if (requested && requested !== 'auto' && configs[requested]) {
     const cfg = configs[requested];
-    const ok = cfg.aruco_id.every(id => byId.has(id));
-    return ok ? requested : null;
+    return cfg.aruco_id.every(id => byId.has(id)) ? requested : null;
   }
   for (const [name, cfg] of Object.entries(configs)) {
     if (cfg.aruco_id.every(id => byId.has(id))) return name;
@@ -66,9 +65,7 @@ function identifyFrame(byId, configs, requested = 'auto') {
   return null;
 }
 
-// --- Geometry helpers ----------------------------------------------------
-
-function pointsToMat(cv, pts) {
+function pointsToMat(pts) {
   const flat = new Float32Array(pts.length * 2);
   for (let i = 0; i < pts.length; i++) {
     flat[2 * i] = pts[i][0];
@@ -86,7 +83,6 @@ function matToPoints(mat) {
 }
 
 function applyHomography(H, xy) {
-  // H is a 3x3 CV_64FC1 Mat (cv.findHomography output)
   const h = H.data64F;
   const out = new Array(xy.length);
   for (let i = 0; i < xy.length; i++) {
@@ -101,9 +97,6 @@ function applyHomography(H, xy) {
 }
 
 function dotsPerMm(xy, uv) {
-  // xy and uv are arrays of 4 corner points (the ArUco quad).
-  // Maximum edge-length ratio gives the highest-resolution direction;
-  // upstream uses this to set output DPI.
   let maxRatio = 0;
   for (let i = 0; i < 4; i++) {
     const j = (i + 1) % 4;
@@ -114,16 +107,11 @@ function dotsPerMm(xy, uv) {
   return maxRatio;
 }
 
-// --- Corner refinement ---------------------------------------------------
-
-function refineCorners(cv, grayMat, H, frameCfg) {
-  // Flatten all listed corner_pos points, compute their approx uv via H.
+function refineCorners(grayMat, H, frameCfg) {
   const xyAll = [];
   for (const edge of frameCfg.corner_pos) for (const p of edge) xyAll.push(p);
   const uvApprox = applyHomography(H, xyAll);
 
-  // Estimate a safe search window in pixels by mapping a small mm cross
-  // around each refinement point and taking the bounding span.
   const searchMm = 0.7 * frameCfg.corner_size / 2;
   const crossXy = [];
   for (const xy of xyAll) {
@@ -149,19 +137,15 @@ function refineCorners(cv, grayMat, H, frameCfg) {
   const winX = Math.max(3, Math.round(sumX / xyAll.length));
   const winY = Math.max(3, Math.round(sumY / xyAll.length));
 
-  const uvMat = pointsToMat(cv, uvApprox);
-  const criteria = new cv.TermCriteria(
-    cv.TERM_CRITERIA_COUNT | cv.TERM_CRITERIA_EPS, 40, 0.001
-  );
+  const uvMat = pointsToMat(uvApprox);
+  const criteria = new cv.TermCriteria(cv.TERM_CRITERIA_COUNT | cv.TERM_CRITERIA_EPS, 40, 0.001);
   cv.cornerSubPix(grayMat, uvMat, new cv.Size(winX, winY), new cv.Size(-1, -1), criteria);
   const uvRefined = matToPoints(uvMat);
   uvMat.delete();
   return { xy: xyAll, uv: uvRefined };
 }
 
-// --- Output remap --------------------------------------------------------
-
-function buildRemap(cv, H, frameCfg, dotsPerMmOut) {
+function buildRemap(H, frameCfg, dotsPerMmOut) {
   const m = frameCfg.margins.inner_content;
   const xmin = m, xmax = frameCfg.width - m;
   const ymin = m, ymax = frameCfg.height - m;
@@ -172,7 +156,6 @@ function buildRemap(cv, H, frameCfg, dotsPerMmOut) {
   const map2 = new cv.Mat(hOut, wOut, cv.CV_32FC1);
   const h = H.data64F;
 
-  // Note: y axis is flipped (ymax at top, ymin at bottom) to match upstream.
   for (let j = 0; j < hOut; j++) {
     const yWorld = hOut === 1 ? ymax : ymax - (ymax - ymin) * j / (hOut - 1);
     for (let i = 0; i < wOut; i++) {
@@ -188,35 +171,26 @@ function buildRemap(cv, H, frameCfg, dotsPerMmOut) {
   return { map1, map2, wOut, hOut };
 }
 
-// --- Top-level pipeline --------------------------------------------------
-
-export function rectify(cv, srcMat, frameConfigs, options = {}) {
+function rectify(srcMat, configs, options) {
   const { requestedFrame = 'auto', refine = true, manualDpi = null } = options;
 
   const gray = new cv.Mat();
-  if (srcMat.channels() === 1) {
-    srcMat.copyTo(gray);
-  } else if (srcMat.channels() === 4) {
-    cv.cvtColor(srcMat, gray, cv.COLOR_RGBA2GRAY);
-  } else {
-    cv.cvtColor(srcMat, gray, cv.COLOR_BGR2GRAY);
-  }
+  if (srcMat.channels() === 1) srcMat.copyTo(gray);
+  else if (srcMat.channels() === 4) cv.cvtColor(srcMat, gray, cv.COLOR_RGBA2GRAY);
+  else cv.cvtColor(srcMat, gray, cv.COLOR_BGR2GRAY);
 
-  let byId, frameName, frameCfg, xy_a, uv_a, H, dpi, dotsPerMmOut, projFine;
-  let xy_c = null, uv_c = null;
-  let map1 = null, map2 = null;
+  let H = null, projFine = null, map1 = null, map2 = null;
   const out = new cv.Mat();
 
   try {
-    byId = detectArucoMarkers(cv, gray);
+    const byId = detectArucoMarkers(gray);
     if (byId.size === 0) throw new Error('No ArUco markers detected.');
 
-    frameName = identifyFrame(byId, frameConfigs, requestedFrame);
+    const frameName = identifyFrame(byId, configs, requestedFrame);
     if (!frameName) throw new Error('No matching frame configuration found for detected markers.');
-    frameCfg = frameConfigs[frameName];
+    const frameCfg = configs[frameName];
 
-    // Aruco features: match the 4 configured marker IDs to their centers.
-    xy_a = []; uv_a = [];
+    const xy_a = [], uv_a = [];
     for (let i = 0; i < 4; i++) {
       const id = frameCfg.aruco_id[i];
       const corners = byId.get(id);
@@ -226,8 +200,8 @@ export function rectify(cv, srcMat, frameConfigs, options = {}) {
       uv_a.push([cx, cy]);
     }
 
-    const xyMat = pointsToMat(cv, xy_a);
-    const uvMat = pointsToMat(cv, uv_a);
+    const xyMat = pointsToMat(xy_a);
+    const uvMat = pointsToMat(uv_a);
     H = cv.findHomography(xyMat, uvMat, 0);
     xyMat.delete();
     uvMat.delete();
@@ -238,14 +212,16 @@ export function rectify(cv, srcMat, frameConfigs, options = {}) {
     }
     projFine = H;
 
-    dpi = manualDpi ?? Math.round(dotsPerMm(xy_a, uv_a) * 25.4);
-    dotsPerMmOut = dpi / 25.4;
+    const dpi = manualDpi != null ? manualDpi : Math.round(dotsPerMm(xy_a, uv_a) * 25.4);
+    const dotsPerMmOut = dpi / 25.4;
+
+    let xy_c = null, uv_c = null;
     if (refine) {
-      const refined = refineCorners(cv, gray, H, frameCfg);
+      const refined = refineCorners(gray, H, frameCfg);
       xy_c = refined.xy;
       uv_c = refined.uv;
-      const xyCMat = pointsToMat(cv, xy_c);
-      const uvCMat = pointsToMat(cv, uv_c);
+      const xyCMat = pointsToMat(xy_c);
+      const uvCMat = pointsToMat(uv_c);
       const HFine = cv.findHomography(xyCMat, uvCMat, 0);
       xyCMat.delete();
       uvCMat.delete();
@@ -257,19 +233,18 @@ export function rectify(cv, srcMat, frameConfigs, options = {}) {
       }
     }
 
-    const maps = buildRemap(cv, projFine, frameCfg, dotsPerMmOut);
+    const maps = buildRemap(projFine, frameCfg, dotsPerMmOut);
     map1 = maps.map1;
     map2 = maps.map2;
     cv.remap(srcMat, out, map1, map2, cv.INTER_CUBIC);
 
-    // Upside-down: upstream's heuristic.
     if (uv_a[0][1] < uv_a[2][1]) cv.rotate(out, out, cv.ROTATE_180);
 
     return {
       mat: out,
       dpi,
       frameName,
-      detection: { markers: byId, arucoXY: xy_a, arucoUV: uv_a, cornerXY: xy_c, cornerUV: uv_c },
+      detection: { arucoUV: uv_a, cornerUV: uv_c },
     };
   } finally {
     gray.delete();
@@ -278,3 +253,64 @@ export function rectify(cv, srcMat, frameConfigs, options = {}) {
     if (map2) map2.delete();
   }
 }
+
+// --- Worker message protocol --------------------------------------------
+
+async function handleRectify({ imageBitmap, configs, options }) {
+  const { width, height } = imageBitmap;
+  const off = new OffscreenCanvas(width, height);
+  const ctx = off.getContext('2d');
+  ctx.drawImage(imageBitmap, 0, 0);
+  const srcImageData = ctx.getImageData(0, 0, width, height);
+  imageBitmap.close?.();
+
+  const srcMat = cv.matFromImageData(srcImageData);
+  let outMat = null;
+  let convMat = null;
+
+  try {
+    const result = rectify(srcMat, configs, options);
+    outMat = result.mat;
+
+    // ImageData expects RGBA. cv.matFromImageData produced RGBA, remap
+    // preserves channels, so out is RGBA — but guard anyway.
+    let rgba = outMat;
+    if (outMat.channels() !== 4) {
+      convMat = new cv.Mat();
+      cv.cvtColor(outMat, convMat, outMat.channels() === 1 ? cv.COLOR_GRAY2RGBA : cv.COLOR_RGB2RGBA);
+      rgba = convMat;
+    }
+    const data = new Uint8ClampedArray(rgba.data);
+    const imageData = new ImageData(data, rgba.cols, rgba.rows);
+
+    return {
+      imageData,
+      dpi: result.dpi,
+      frameName: result.frameName,
+      detection: result.detection,
+    };
+  } finally {
+    srcMat.delete();
+    if (outMat) outMat.delete();
+    if (convMat) convMat.delete();
+  }
+}
+
+self.onmessage = async (e) => {
+  const { id, type, payload } = e.data || {};
+  try {
+    await cvReady;
+    if (type === 'ping') {
+      self.postMessage({ id, ok: true });
+      return;
+    }
+    if (type === 'rectify') {
+      const result = await handleRectify(payload);
+      self.postMessage({ id, ok: true, result }, [result.imageData.data.buffer]);
+      return;
+    }
+    self.postMessage({ id, ok: false, error: `Unknown message type: ${type}` });
+  } catch (err) {
+    self.postMessage({ id, ok: false, error: (err && err.message) || String(err) });
+  }
+};
