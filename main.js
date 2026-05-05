@@ -29,22 +29,50 @@ const showLoading = (msg) => {
 const hideLoading = () => $('loadingOverlay').classList.add('hidden');
 
 // --- OpenCV.js bootstrap -------------------------------------------------
+// Loaded lazily on first use. Eager loading at boot can stall the main thread
+// for many seconds during WASM compilation on lower-spec devices.
 
-function waitForOpenCV() {
-  return new Promise((resolve, reject) => {
-    const start = performance.now();
-    const tick = () => {
-      if (typeof cv !== 'undefined' && cv.Mat) return resolve(cv);
-      if (typeof cv !== 'undefined' && cv.onRuntimeInitialized !== undefined) {
+const OPENCV_URL = 'https://cdn.jsdelivr.net/npm/@techstark/opencv-js@4.10.0-release.1/dist/opencv.js';
+let openCvPromise = null;
+
+function ensureOpenCV() {
+  if (openCvPromise) return openCvPromise;
+  setStatus('Loading OpenCV.js (~10 MB)…');
+  openCvPromise = new Promise((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = OPENCV_URL;
+    script.async = true;
+    script.onerror = () => reject(new Error('Failed to download OpenCV.js'));
+    script.onload = () => {
+      // Module is loaded but the WASM runtime may still be initializing.
+      const start = performance.now();
+      const check = () => {
+        if (typeof cv !== 'undefined' && cv.Mat) {
+          state.cv = cv;
+          resolve(cv);
+          return;
+        }
+        if (typeof cv !== 'undefined' && typeof cv.then === 'function') {
+          // Some builds expose a Promise on the global.
+          cv.then((real) => { state.cv = real; resolve(real); }, reject);
+          return;
+        }
+        if (performance.now() - start > 60000) {
+          reject(new Error('OpenCV.js loaded but never initialized'));
+          return;
+        }
+        setTimeout(check, 50);
+      };
+      // Hook the standard Emscripten init callback if available, plus poll.
+      if (typeof cv !== 'undefined' && 'onRuntimeInitialized' in cv) {
         const prior = cv.onRuntimeInitialized;
-        cv.onRuntimeInitialized = () => { prior?.(); resolve(cv); };
-        return;
+        cv.onRuntimeInitialized = () => { try { prior?.(); } catch {} check(); };
       }
-      if (performance.now() - start > 30000) return reject(new Error('OpenCV.js failed to load'));
-      setTimeout(tick, 50);
+      check();
     };
-    tick();
+    document.head.appendChild(script);
   });
+  return openCvPromise;
 }
 
 // --- Source pipeline -----------------------------------------------------
@@ -62,11 +90,13 @@ async function setSourceFromImageElement(el) {
   disposeSrcMat();
   disposeResult();
   state.srcDisplay = el;
-  state.srcMat = state.cv.imread(el);
+  // Show the input immediately even if OpenCV hasn't loaded yet.
   drawToCanvas($('inputCanvas'), el);
+  switchView('input');
+  await ensureOpenCV();
+  state.srcMat = state.cv.imread(el);
   $('runBtn').disabled = false;
   setStatus(`Loaded ${state.srcMat.cols} × ${state.srcMat.rows}`);
-  switchView('input');
 }
 
 function drawToCanvas(canvas, source) {
@@ -135,11 +165,14 @@ function drawRectified() {
 // --- Run -----------------------------------------------------------------
 
 async function run() {
-  if (!state.srcMat || !state.configs) return;
+  if (!state.srcDisplay) return;
   showLoading('Detecting & rectifying…');
   await new Promise(r => setTimeout(r, 0)); // let DOM update
 
   try {
+    await ensureOpenCV();
+    if (!state.srcMat) state.srcMat = state.cv.imread(state.srcDisplay);
+    if (!state.configs) state.configs = await loadFrameConfigs();
     disposeResult();
     const requestedFrame = $('frameSelect').value;
     const refine = $('refineCorners').checked;
@@ -372,15 +405,13 @@ async function boot() {
   $('runBtn').addEventListener('click', run);
   $('downloadBtn').addEventListener('click', downloadResult);
 
+  // Frame configs are tiny JSON, fine to load eagerly.
   try {
-    state.cv = await waitForOpenCV();
-    setStatus('OpenCV.js ready. Loading frame configs…');
     state.configs = await loadFrameConfigs();
     const names = Object.keys(state.configs).join(', ');
-    setStatus(`Ready. Frames available: ${names}.`);
+    setStatus(`Ready. Frames: ${names}. (OpenCV.js loads on first action.)`);
   } catch (err) {
-    console.error(err);
-    setStatus(`Init failed: ${err.message}`);
+    setStatus(`Config load failed: ${err.message}`);
   }
 }
 

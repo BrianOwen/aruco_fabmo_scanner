@@ -65,8 +65,10 @@
       });
     })();
   </script>
-  <script async src="https://cdn.jsdelivr.net/npm/@techstark/opencv-js@4.10.0-release.1/dist/opencv.js"></script>
-  <script src="/shared/fabmo-bridge.js"></script>
+  <!-- OpenCV.js is loaded lazily by main.js on first use; loading it eagerly
+       stalls the main thread for several seconds on slower devices and can
+       leave the page unresponsive (even to reload) during WASM compilation. -->
+  <script defer src="/shared/fabmo-bridge.js" onerror="this.dataset.failed='1'"></script>
 </head>
 <body>
 
@@ -78,7 +80,7 @@
       <div class="sb-brand">
         <a href="/"><img src="../ui_testbed/SBLogo Crop.png" alt="ShopBot Labs" class="sidebar-logo sb-brand-logo"></a>
         <span class="sb-brand-name">ArUco Scanner</span>
-        <span class="app-version">v0.2</span>
+        <span class="app-version">v0.3</span>
       </div>
     </div>
 
