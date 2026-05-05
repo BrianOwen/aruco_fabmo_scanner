@@ -229,6 +229,43 @@ function drawTraceOverlay() {
   ctx.textBaseline = 'alphabetic';
 }
 
+function drawPreview() {
+  // Clean SVG-style preview: white "paper", black contour outlines, no
+  // photo background. Drawn at the rectified image's pixel size so the
+  // CSS object-fit scaling matches the other tabs. Layers (contours,
+  // toolpath, …) are independently togglable via the layers param.
+  if (!state.result || !state.trace) return;
+  const canvas = $('previewCanvas');
+  const { imageData, dpi } = state.result;
+  canvas.width = imageData.width;
+  canvas.height = imageData.height;
+  const ctx = canvas.getContext('2d');
+
+  ctx.fillStyle = 'white';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  const pxPerMm = dpi / 25.4;
+
+  // Contour layer.
+  ctx.strokeStyle = 'black';
+  ctx.lineWidth = Math.max(2, canvas.width / 1000);
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+  for (const c of state.trace.contours) {
+    if (c.points.length < 2) continue;
+    ctx.beginPath();
+    for (let i = 0; i < c.points.length; i++) {
+      const px = c.points[i][0] * pxPerMm;
+      const py = c.points[i][1] * pxPerMm;
+      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+    ctx.stroke();
+  }
+
+  // (toolpath layer goes here in a follow-up — drawn in red over the same canvas)
+}
+
 // --- Run -----------------------------------------------------------------
 
 async function run() {
@@ -325,6 +362,7 @@ async function runTrace() {
     state.trace = trace;
 
     drawTraceOverlay();
+    drawPreview();
     const totalAreaMm2 = trace.contours.reduce((s, c) => s + c.areaMm2, 0);
     $('traceInfo').classList.remove('hidden');
     $('traceInfo').textContent =

@@ -80,7 +80,7 @@
       <div class="sb-brand">
         <a href="/"><img src="../ui_testbed/SBLogo Crop.png" alt="ShopBot Labs" class="sidebar-logo sb-brand-logo"></a>
         <span class="sb-brand-name">ArUco Scanner</span>
-        <span class="app-version">v0.9</span>
+        <span class="app-version">v0.10</span>
       </div>
     </div>
 
@@ -205,11 +205,13 @@
       <button class="view-tab" data-view="detect">Detection</button>
       <button class="view-tab" data-view="output">Rectified</button>
       <button class="view-tab" data-view="trace">Trace</button>
+      <button class="view-tab" data-view="preview">Preview</button>
     </div>
     <canvas id="inputCanvas" class="view-canvas"></canvas>
     <canvas id="detectCanvas" class="view-canvas hidden"></canvas>
     <canvas id="outputCanvas" class="view-canvas hidden"></canvas>
     <canvas id="traceCanvas" class="view-canvas hidden"></canvas>
+    <canvas id="previewCanvas" class="view-canvas hidden"></canvas>
     <div id="statusBar">
       <span id="statusText">Loading OpenCV.js…</span>
     </div>
