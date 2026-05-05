@@ -6,7 +6,15 @@
 // Pipeline is the same JS port of aruco-frame.py used previously, just moved
 // into the worker so cv is only ever touched here.
 
-self.importScripts('https://cdn.jsdelivr.net/npm/@techstark/opencv-js@4.10.0-release.1/dist/opencv.js');
+// Tell Emscripten where the companion .wasm lives. Without this it tries to
+// fetch opencv_js.wasm relative to the worker's own URL (our origin), which
+// 404s when opencv.js itself was importScripts'd from a CDN.
+const OPENCV_BASE = 'https://cdn.jsdelivr.net/npm/@techstark/opencv-js@4.10.0-release.1/dist/';
+self.Module = {
+  locateFile: (filename) => OPENCV_BASE + filename,
+};
+
+self.importScripts(OPENCV_BASE + 'opencv.js');
 
 const cvReady = new Promise((resolve, reject) => {
   const start = Date.now();
