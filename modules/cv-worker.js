@@ -459,71 +459,83 @@ async function handleExtractContours(payload) {
 
 // --- Geometry helpers ---------------------------------------------------
 
+// Sign of the polygon's signed area. +1 for CCW (math convention), -1 for
+// CW, 0 for degenerate. Used to detect "interior" relative to each edge.
+function signedAreaSign(pts) {
+  let s = 0;
+  const N = pts.length;
+  for (let i = 0; i < N; i++) {
+    const a = pts[i], b = pts[(i + 1) % N];
+    s += a[0] * b[1] - b[0] * a[1];
+  }
+  return Math.sign(s);
+}
+
 // Collapse edges shorter than minLen by extending the two adjacent edges
 // until they meet — "bump the straight line out to absorb the feature".
 //
-// For polygon traversal prev → a → b → next, we want the intersection
-// of (line through prev-a, extended past a) with (line through b-next,
-// extended back past b). Parameterising:
+// Strict safety rules to keep pockets from being undersized (per the
+// user's rule: oversize is fine, cutting corners is not):
 //
-//   L1(t1) = prev + t1·(a - prev),  forward extension means t1 > 1
-//   L2(t2) = b    + t2·(next - b),  backward extension means t2 < 0
+//   1. Forward extension only — the intersection of L1(t1) = prev + t1·(a-prev)
+//      and L2(t2) = b + t2·(next-b) must satisfy t1 > 1 AND t2 < 0.
+//   2. Distance cap proportional to the gap being closed: max(gap × 2, 0.5 mm).
+//   3. Outward only — the merged point must lie on the *exterior* side of
+//      edge a-b. For a CCW polygon, exterior = right of the edge (cross < 0);
+//      for CW, exterior = left (cross > 0). cross * orientation < 0.
 //
-// Any intersection that violates these inequalities lies in the wrong
-// direction and would create a self-intersecting spike (this was the
-// bug). We also distance-cap so that near-parallel neighbors (where the
-// "true" meeting point is far away) fall back to the midpoint of a-b.
+// If no candidate satisfies all three, the short edge is left alone.
+// Better to keep a tiny jag than to slice into the silhouette.
 function collapseShortEdges(points, minLen) {
   if (!points || points.length < 4 || minLen <= 0) return points;
   let pts = points.slice();
+  const orientation = signedAreaSign(pts);
+  if (orientation === 0) return pts;
   let safety = pts.length * 4;
 
   while (safety-- > 0 && pts.length >= 4) {
     const N = pts.length;
-    let minIdx = -1, minD = Infinity;
+    let bestIdx = -1, bestD = Infinity, bestMerged = null;
+
     for (let i = 0; i < N; i++) {
       const a = pts[i], b = pts[(i + 1) % N];
       const d = Math.hypot(b[0] - a[0], b[1] - a[1]);
-      if (d < minD) { minD = d; minIdx = i; }
-    }
-    if (minD >= minLen) break;
+      if (d >= minLen) continue;
 
-    const prev = pts[(minIdx - 1 + N) % N];
-    const a = pts[minIdx];
-    const b = pts[(minIdx + 1) % N];
-    const next = pts[(minIdx + 2) % N];
+      const prev = pts[(i - 1 + N) % N];
+      const next = pts[(i + 2) % N];
 
-    const mid = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
-    let merged = mid;
+      const d1x = a[0] - prev[0], d1y = a[1] - prev[1];
+      const d2x = next[0] - b[0], d2y = next[1] - b[1];
+      const det = d1y * d2x - d1x * d2y;
+      if (Math.abs(det) < 1e-9) continue;
 
-    // Cap the extension proportional to the gap being closed, not to
-    // the threshold setting: a 0.1 mm gap shouldn't be allowed to push
-    // the merged vertex 15 mm away just because minLen is 15 mm. The
-    // 0.5 mm floor handles near-zero edges so we still find a useful
-    // intersection at moderate angles.
-    const farCap = Math.max(minD * 2, 0.5);
-
-    const d1x = a[0] - prev[0], d1y = a[1] - prev[1];
-    const d2x = next[0] - b[0], d2y = next[1] - b[1];
-    const det = d1y * d2x - d1x * d2y;
-    if (Math.abs(det) > 1e-9) {
       const rx = b[0] - prev[0], ry = b[1] - prev[1];
       const t1 = (d2x * ry - d2y * rx) / det;
       const t2 = (d1x * ry - d1y * rx) / det;
-      if (t1 > 1 && t2 < 0) {
-        const ix = [prev[0] + t1 * d1x, prev[1] + t1 * d1y];
-        const dToA = Math.hypot(ix[0] - a[0], ix[1] - a[1]);
-        const dToB = Math.hypot(ix[0] - b[0], ix[1] - b[1]);
-        if (dToA <= farCap && dToB <= farCap) merged = ix;
-      }
+      if (!(t1 > 1 && t2 < 0)) continue;
+
+      const ix = [prev[0] + t1 * d1x, prev[1] + t1 * d1y];
+      const farCap = Math.max(d * 2, 0.5);
+      const dToA = Math.hypot(ix[0] - a[0], ix[1] - a[1]);
+      const dToB = Math.hypot(ix[0] - b[0], ix[1] - b[1]);
+      if (dToA > farCap || dToB > farCap) continue;
+
+      // Outward check: merged must land on the exterior side of edge a-b.
+      const cross = (b[0] - a[0]) * (ix[1] - a[1]) - (b[1] - a[1]) * (ix[0] - a[0]);
+      if (cross * orientation >= 0) continue;
+
+      if (d < bestD) { bestD = d; bestIdx = i; bestMerged = ix; }
     }
 
-    if (minIdx + 1 < N) {
-      pts.splice(minIdx, 2, merged);
+    if (bestIdx < 0) break;
+
+    if (bestIdx + 1 < pts.length) {
+      pts.splice(bestIdx, 2, bestMerged);
     } else {
       pts.shift();
       pts.pop();
-      pts.unshift(merged);
+      pts.unshift(bestMerged);
     }
   }
 
