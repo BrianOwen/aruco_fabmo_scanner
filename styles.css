@@ -138,6 +138,25 @@ body {
   border-radius: 3px;
 }
 
+.slider-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.slider-row input[type="range"] {
+  flex: 1;
+  min-width: 0;
+}
+
+.slider-value {
+  min-width: 38px;
+  text-align: right;
+  font-family: monospace;
+  font-size: 12px;
+  opacity: 0.85;
+}
+
 .checkbox-label {
   display: flex;
   align-items: center;

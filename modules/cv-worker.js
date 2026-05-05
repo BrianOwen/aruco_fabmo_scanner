@@ -273,6 +273,20 @@ function rectify(srcMat, configs, options) {
   }
 }
 
+// --- Persistent state for downstream ops --------------------------------
+// We keep the rectified Mat in worker scope so trace re-runs (which only
+// re-threshold the same image) don't have to re-do detection or re-transfer
+// pixels across the worker boundary.
+
+let lastRectified = null; // { mat: cv.Mat (RGBA), dpi, frameName, mmPerPx }
+
+function disposeLastRectified() {
+  if (lastRectified) {
+    lastRectified.mat.delete();
+    lastRectified = null;
+  }
+}
+
 // --- Worker message protocol --------------------------------------------
 
 async function handleRectify({ imageBitmap, configs, options }) {
@@ -284,21 +298,28 @@ async function handleRectify({ imageBitmap, configs, options }) {
   imageBitmap.close?.();
 
   const srcMat = cv.matFromImageData(srcImageData);
-  let outMat = null;
-  let convMat = null;
 
   try {
     const result = rectify(srcMat, configs, options);
-    outMat = result.mat;
-
-    // ImageData expects RGBA. cv.matFromImageData produced RGBA, remap
-    // preserves channels, so out is RGBA — but guard anyway.
-    let rgba = outMat;
-    if (outMat.channels() !== 4) {
-      convMat = new cv.Mat();
-      cv.cvtColor(outMat, convMat, outMat.channels() === 1 ? cv.COLOR_GRAY2RGBA : cv.COLOR_RGB2RGBA);
-      rgba = convMat;
+    let rgba = result.mat;
+    if (rgba.channels() !== 4) {
+      const conv = new cv.Mat();
+      cv.cvtColor(rgba, conv, rgba.channels() === 1 ? cv.COLOR_GRAY2RGBA : cv.COLOR_RGB2RGBA);
+      rgba.delete();
+      rgba = conv;
     }
+
+    // Take ownership of the rectified mat for subsequent trace calls.
+    disposeLastRectified();
+    lastRectified = {
+      mat: rgba,
+      dpi: result.dpi,
+      frameName: result.frameName,
+      mmPerPx: 25.4 / result.dpi,
+    };
+
+    // ImageData copy — its buffer is transferred to main, but lastRectified.mat
+    // keeps an independent copy of the pixels.
     const data = new Uint8ClampedArray(rgba.data);
     const imageData = new ImageData(data, rgba.cols, rgba.rows);
 
@@ -311,9 +332,114 @@ async function handleRectify({ imageBitmap, configs, options }) {
     };
   } finally {
     srcMat.delete();
-    if (outMat) outMat.delete();
-    if (convMat) convMat.delete();
   }
+}
+
+// --- Trace (threshold + contour extraction) -----------------------------
+
+function extractContours(params) {
+  if (!lastRectified) throw new Error('No rectified image — run Detect & Rectify first.');
+
+  const { blurPx, thresholdOffset, morphClosePx, minAreaMm2, simplifyMm } = params;
+  const { mat: srcRgba, mmPerPx } = lastRectified;
+  const widthMm = srcRgba.cols * mmPerPx;
+  const heightMm = srcRgba.rows * mmPerPx;
+
+  const gray = new cv.Mat();
+  const blurred = new cv.Mat();
+  const otsuTmp = new cv.Mat();
+  const binary = new cv.Mat();
+  let cleaned = null;
+  const contours = new cv.MatVector();
+  const hierarchy = new cv.Mat();
+
+  try {
+    cv.cvtColor(srcRgba, gray, cv.COLOR_RGBA2GRAY);
+
+    if (blurPx > 0) {
+      const k = Math.round(blurPx) * 2 + 1;
+      cv.GaussianBlur(gray, blurred, new cv.Size(k, k), 0, 0);
+    } else {
+      gray.copyTo(blurred);
+    }
+
+    // Find Otsu's threshold once, then re-threshold (inverted) with the
+    // user's offset so the slider is centered on Otsu's pick.
+    const otsuValue = cv.threshold(blurred, otsuTmp, 0, 255, cv.THRESH_BINARY | cv.THRESH_OTSU);
+    const finalThresh = Math.max(0, Math.min(255, otsuValue + thresholdOffset));
+    cv.threshold(blurred, binary, finalThresh, 255, cv.THRESH_BINARY_INV);
+
+    cleaned = binary;
+    if (morphClosePx > 0) {
+      const k = Math.round(morphClosePx) * 2 + 1;
+      const kernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(k, k));
+      const out = new cv.Mat();
+      cv.morphologyEx(binary, out, cv.MORPH_CLOSE, kernel);
+      kernel.delete();
+      cleaned = out; // we'll delete `out` below; `binary` is freed in the outer finally
+    }
+
+    cv.findContours(cleaned, contours, hierarchy, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
+
+    const minAreaPx2 = minAreaMm2 / (mmPerPx * mmPerPx);
+    const epsilonPx = Math.max(0.001, simplifyMm / mmPerPx);
+    const out = [];
+
+    for (let i = 0; i < contours.size(); i++) {
+      const contour = contours.get(i);
+      const areaPx2 = cv.contourArea(contour);
+      if (areaPx2 < minAreaPx2) {
+        contour.delete();
+        continue;
+      }
+
+      const simplified = new cv.Mat();
+      cv.approxPolyDP(contour, simplified, epsilonPx, true);
+
+      const points = new Array(simplified.rows);
+      let sx = 0, sy = 0;
+      for (let j = 0; j < simplified.rows; j++) {
+        const px = simplified.data32S[2 * j];
+        const py = simplified.data32S[2 * j + 1];
+        points[j] = [px * mmPerPx, py * mmPerPx];
+        sx += px; sy += py;
+      }
+      const cx = simplified.rows ? (sx / simplified.rows) * mmPerPx : 0;
+      const cy = simplified.rows ? (sy / simplified.rows) * mmPerPx : 0;
+
+      out.push({
+        points,
+        areaMm2: areaPx2 * mmPerPx * mmPerPx,
+        centroidMm: [cx, cy],
+      });
+
+      simplified.delete();
+      contour.delete();
+    }
+
+    // Sort largest-first so labels are consistently ordered.
+    out.sort((a, b) => b.areaMm2 - a.areaMm2);
+
+    return {
+      contours: out,
+      widthMm,
+      heightMm,
+      otsuValue,
+      appliedThresh: finalThresh,
+    };
+  } finally {
+    gray.delete();
+    blurred.delete();
+    otsuTmp.delete();
+    if (cleaned && cleaned !== binary) cleaned.delete();
+    binary.delete();
+    contours.delete();
+    hierarchy.delete();
+  }
+}
+
+async function handleExtractContours(payload) {
+  return extractContours(payload);
 }
 
 self.onmessage = async (e) => {
@@ -327,6 +453,11 @@ self.onmessage = async (e) => {
     if (type === 'rectify') {
       const result = await handleRectify(payload);
       self.postMessage({ id, ok: true, result }, [result.imageData.data.buffer]);
+      return;
+    }
+    if (type === 'extractContours') {
+      const result = await handleExtractContours(payload);
+      self.postMessage({ id, ok: true, result });
       return;
     }
     self.postMessage({ id, ok: false, error: `Unknown message type: ${type}` });

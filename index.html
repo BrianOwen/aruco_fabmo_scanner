@@ -80,7 +80,7 @@
       <div class="sb-brand">
         <a href="/"><img src="../ui_testbed/SBLogo Crop.png" alt="ShopBot Labs" class="sidebar-logo sb-brand-logo"></a>
         <span class="sb-brand-name">ArUco Scanner</span>
-        <span class="app-version">v0.8</span>
+        <span class="app-version">v0.9</span>
       </div>
     </div>
 
@@ -156,6 +156,46 @@
         <button id="downloadBtn" class="sb-btn-output" disabled>Download PNG</button>
       </div>
     </section>
+
+    <!-- Trace Section -->
+    <section class="control-section sb-section hidden" id="traceSection">
+      <h2 class="sb-section-title">Trace</h2>
+      <div class="input-grid">
+        <label>Blur:</label>
+        <div class="slider-row">
+          <input type="range" id="blurPx" min="0" max="15" step="1" value="5">
+          <span class="slider-value" id="blurPxLabel">5 px</span>
+        </div>
+
+        <label>Threshold:</label>
+        <div class="slider-row">
+          <input type="range" id="threshOffset" min="-50" max="50" step="1" value="0">
+          <span class="slider-value" id="threshOffsetLabel">0</span>
+        </div>
+
+        <label>Close:</label>
+        <div class="slider-row">
+          <input type="range" id="morphClosePx" min="0" max="15" step="1" value="3">
+          <span class="slider-value" id="morphClosePxLabel">3 px</span>
+        </div>
+
+        <label>Min area:</label>
+        <div class="input-with-unit">
+          <input type="number" id="minAreaMm2" min="0" step="10" value="100">
+          <span>mm²</span>
+        </div>
+
+        <label>Simplify:</label>
+        <div class="input-with-unit">
+          <input type="number" id="simplifyMm" min="0" step="0.05" value="0.2">
+          <span>mm</span>
+        </div>
+      </div>
+      <div id="traceInfo" class="info-block hidden"></div>
+      <div class="button-row">
+        <button id="downloadSvgBtn" class="sb-btn-output" disabled>Download SVG</button>
+      </div>
+    </section>
   </div>
 
   <!-- Main Canvas Area -->
@@ -164,10 +204,12 @@
       <button class="view-tab active" data-view="input">Input</button>
       <button class="view-tab" data-view="detect">Detection</button>
       <button class="view-tab" data-view="output">Rectified</button>
+      <button class="view-tab" data-view="trace">Trace</button>
     </div>
     <canvas id="inputCanvas" class="view-canvas"></canvas>
     <canvas id="detectCanvas" class="view-canvas hidden"></canvas>
     <canvas id="outputCanvas" class="view-canvas hidden"></canvas>
+    <canvas id="traceCanvas" class="view-canvas hidden"></canvas>
     <div id="statusBar">
       <span id="statusText">Loading OpenCV.js…</span>
     </div>

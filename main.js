@@ -17,6 +17,7 @@ const state = {
   configs: null,
   srcDisplay: null,         // HTMLImageElement or HTMLCanvasElement
   result: null,             // { imageData, dpi, frameName, detection }
+  trace: null,              // { contours, widthMm, heightMm, otsuValue, appliedThresh }
   cameraStream: null,
 };
 
@@ -99,7 +100,11 @@ async function callWorker(type, payload, transfer = []) {
 
 function disposeResult() {
   state.result = null;
+  state.trace = null;
   $('downloadBtn').disabled = true;
+  $('downloadSvgBtn').disabled = true;
+  $('traceSection').classList.add('hidden');
+  $('traceInfo').classList.add('hidden');
 }
 
 async function setSourceFromImageElement(el) {
@@ -175,6 +180,55 @@ function drawRectified() {
   canvas.getContext('2d').putImageData(imageData, 0, 0);
 }
 
+function drawTraceOverlay() {
+  if (!state.result || !state.trace) return;
+  const canvas = $('traceCanvas');
+  const { imageData, dpi } = state.result;
+  canvas.width = imageData.width;
+  canvas.height = imageData.height;
+  const ctx = canvas.getContext('2d');
+
+  // Rectified image, dimmed so contours pop.
+  ctx.putImageData(imageData, 0, 0);
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.55)';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  const pxPerMm = dpi / 25.4;
+  ctx.strokeStyle = 'rgba(0, 220, 255, 0.95)';
+  ctx.fillStyle = 'rgba(0, 220, 255, 0.18)';
+  ctx.lineWidth = Math.max(2, canvas.width / 800);
+
+  for (const c of state.trace.contours) {
+    if (c.points.length < 2) continue;
+    ctx.beginPath();
+    for (let i = 0; i < c.points.length; i++) {
+      const px = c.points[i][0] * pxPerMm;
+      const py = c.points[i][1] * pxPerMm;
+      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+  }
+
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.95)';
+  ctx.strokeStyle = 'rgba(0, 0, 0, 0.85)';
+  ctx.font = `${Math.max(14, canvas.width / 80)}px monospace`;
+  ctx.lineWidth = 3;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  for (const c of state.trace.contours) {
+    if (!c.centroidMm) continue;
+    const px = c.centroidMm[0] * pxPerMm;
+    const py = c.centroidMm[1] * pxPerMm;
+    const label = `${Math.round(c.areaMm2)} mm²`;
+    ctx.strokeText(label, px, py);
+    ctx.fillText(label, px, py);
+  }
+  ctx.textAlign = 'start';
+  ctx.textBaseline = 'alphabetic';
+}
+
 // --- Run -----------------------------------------------------------------
 
 async function run() {
@@ -222,6 +276,12 @@ async function run() {
       `Refine: ${refineNote}`;
     $('downloadBtn').disabled = false;
     setStatus(`Rectified at ${result.dpi} DPI`);
+
+    // Reveal the trace section and kick off an initial trace using current
+    // slider values. The view stays on Rectified so the user can verify
+    // rectification first, then switch to Trace when they're ready.
+    $('traceSection').classList.remove('hidden');
+    runTrace();
   } catch (err) {
     console.error(err);
     $('runInfo').classList.remove('hidden');
@@ -230,6 +290,98 @@ async function run() {
   } finally {
     hideLoading();
   }
+}
+
+// --- Trace ---------------------------------------------------------------
+
+let traceDebounceTimer = null;
+let traceInFlight = false;
+let traceQueued = false;
+
+function scheduleTrace() {
+  clearTimeout(traceDebounceTimer);
+  traceDebounceTimer = setTimeout(() => {
+    if (traceInFlight) { traceQueued = true; return; }
+    runTrace();
+  }, 120);
+}
+
+function readTraceParams() {
+  return {
+    blurPx: parseInt($('blurPx').value, 10) || 0,
+    thresholdOffset: parseInt($('threshOffset').value, 10) || 0,
+    morphClosePx: parseInt($('morphClosePx').value, 10) || 0,
+    minAreaMm2: parseFloat($('minAreaMm2').value) || 0,
+    simplifyMm: parseFloat($('simplifyMm').value) || 0,
+  };
+}
+
+async function runTrace() {
+  if (!state.result) return;
+  traceInFlight = true;
+  try {
+    const params = readTraceParams();
+    const trace = await callWorker('extractContours', params);
+    state.trace = trace;
+
+    drawTraceOverlay();
+    const totalAreaMm2 = trace.contours.reduce((s, c) => s + c.areaMm2, 0);
+    $('traceInfo').classList.remove('hidden');
+    $('traceInfo').textContent =
+      `Contours:    ${trace.contours.length}\n` +
+      `Otsu thr:    ${trace.otsuValue}  (applied ${trace.appliedThresh})\n` +
+      `Total area:  ${Math.round(totalAreaMm2)} mm²`;
+    $('downloadSvgBtn').disabled = trace.contours.length === 0;
+  } catch (err) {
+    console.error(err);
+    $('traceInfo').classList.remove('hidden');
+    $('traceInfo').textContent = `Trace error: ${err.message}`;
+    $('downloadSvgBtn').disabled = true;
+  } finally {
+    traceInFlight = false;
+    if (traceQueued) {
+      traceQueued = false;
+      scheduleTrace();
+    }
+  }
+}
+
+// --- SVG export ----------------------------------------------------------
+
+function buildSvg() {
+  if (!state.trace) return null;
+  const w = state.trace.widthMm.toFixed(2);
+  const h = state.trace.heightMm.toFixed(2);
+  const paths = state.trace.contours.map(c => {
+    if (c.points.length < 2) return '';
+    const d = c.points
+      .map((p, i) => `${i === 0 ? 'M' : 'L'} ${p[0].toFixed(3)} ${p[1].toFixed(3)}`)
+      .join(' ') + ' Z';
+    return `    <path d="${d}" />`;
+  }).filter(Boolean).join('\n');
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg"
+     width="${w}mm" height="${h}mm"
+     viewBox="0 0 ${w} ${h}">
+  <g fill="none" stroke="black" stroke-width="0.2">
+${paths}
+  </g>
+</svg>
+`;
+}
+
+function downloadSvg() {
+  const svg = buildSvg();
+  if (!svg) return;
+  const blob = new Blob([svg], { type: 'image/svg+xml' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `aruco_trace_${state.result?.frameName ?? 'scan'}.svg`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 // --- PNG export with embedded DPI ---------------------------------------
@@ -412,6 +564,26 @@ function wireViewTabs() {
   }
 }
 
+function wireTraceControls() {
+  // Sliders: also update their inline value labels.
+  const labelSpec = [
+    ['blurPx', 'blurPxLabel', (v) => `${v} px`],
+    ['threshOffset', 'threshOffsetLabel', (v) => `${v > 0 ? '+' : ''}${v}`],
+    ['morphClosePx', 'morphClosePxLabel', (v) => `${v} px`],
+  ];
+  for (const [inputId, labelId, fmt] of labelSpec) {
+    const input = $(inputId);
+    const label = $(labelId);
+    const update = () => { label.textContent = fmt(input.value); };
+    update();
+    input.addEventListener('input', () => { update(); scheduleTrace(); });
+  }
+  for (const id of ['minAreaMm2', 'simplifyMm']) {
+    $(id).addEventListener('input', scheduleTrace);
+  }
+  $('downloadSvgBtn').addEventListener('click', downloadSvg);
+}
+
 // --- Boot ---------------------------------------------------------------
 
 async function boot() {
@@ -419,6 +591,7 @@ async function boot() {
   wireFileSource();
   wireCameraSource();
   wireViewTabs();
+  wireTraceControls();
   $('runBtn').addEventListener('click', run);
   $('downloadBtn').addEventListener('click', downloadResult);
 
