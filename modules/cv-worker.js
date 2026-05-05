@@ -38,7 +38,9 @@ function detectArucoMarkers(grayMat) {
   try { params.adaptiveThreshWinSizeMax = 40; } catch (e) {}
   try { params.useAruco3Detection = true; } catch (e) {}
 
-  const detector = new cv.aruco_ArucoDetector(dict, params);
+  // techstark's binding requires the 3-arg form (dict, params, refineParams).
+  const refineParams = new cv.aruco_RefineParameters(10, 3, true);
+  const detector = new cv.aruco_ArucoDetector(dict, params, refineParams);
   const corners = new cv.MatVector();
   const ids = new cv.Mat();
   const rejected = new cv.MatVector();
@@ -56,6 +58,7 @@ function detectArucoMarkers(grayMat) {
   detector.delete();
   dict.delete();
   params.delete();
+  refineParams.delete();
   corners.delete();
   ids.delete();
   rejected.delete();
