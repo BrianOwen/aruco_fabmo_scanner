@@ -61,6 +61,12 @@ is intended to make that swap a one-file change.
 
 ## Roadmap
 
+- [ ] **Pure-JS `cornerSubPix` port** to restore upstream-parity accuracy.
+  `@techstark/opencv-js@4.10` doesn't expose `cv.cornerSubPix`, so the
+  worker currently falls back to ArUco-only homography (run info shows
+  `Refine: skipped (cornerSubPix unavailable)`). Upstream debug prints
+  put refined error at ~0.1 mm vs ~0.5 mm initial — usable, but worth
+  closing for tilted-camera shots.
 - [ ] Iterative lens distortion solve (port from `utils/solve_lens.py`)
 - [ ] Live-preview detection while the camera is running
 - [ ] Direct handoff to image_carver / lithophane / terrain_carver
