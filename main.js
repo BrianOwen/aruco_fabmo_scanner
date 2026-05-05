@@ -373,6 +373,7 @@ function readTraceParams() {
     morphClosePx: parseInt($('morphClosePx').value, 10) || 0,
     minAreaMm2: parseFloat($('minAreaMm2').value) || 0,
     simplifyMm: parseFloat($('simplifyMm').value) || 0,
+    minFeatureMm: parseFloat($('minFeatureMm').value) || 0,
   };
 }
 
@@ -678,7 +679,7 @@ function wireTraceControls() {
     update();
     input.addEventListener('input', () => { update(); scheduleTrace(); });
   }
-  for (const id of ['minAreaMm2', 'simplifyMm']) {
+  for (const id of ['minAreaMm2', 'simplifyMm', 'minFeatureMm']) {
     $(id).addEventListener('input', scheduleTrace);
   }
   $('downloadSvgBtn').addEventListener('click', downloadSvg);

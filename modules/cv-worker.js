@@ -345,7 +345,10 @@ async function handleRectify({ imageBitmap, configs, options }) {
 function extractContours(params) {
   if (!lastRectified) throw new Error('No rectified image — run Detect & Rectify first.');
 
-  const { blurPx, thresholdOffset, morphClosePx, minAreaMm2, simplifyMm } = params;
+  const {
+    blurPx, thresholdOffset, morphClosePx,
+    minAreaMm2, simplifyMm, minFeatureMm = 0,
+  } = params;
   const { mat: srcRgba, mmPerPx } = lastRectified;
   const widthMm = srcRgba.cols * mmPerPx;
   const heightMm = srcRgba.rows * mmPerPx;
@@ -401,16 +404,21 @@ function extractContours(params) {
       const simplified = new cv.Mat();
       cv.approxPolyDP(contour, simplified, epsilonPx, true);
 
-      const points = new Array(simplified.rows);
-      let sx = 0, sy = 0;
+      // Convert to mm-space points, then collapse edges < minFeatureMm
+      // by extending neighbors to their intersection.
+      let points = new Array(simplified.rows);
       for (let j = 0; j < simplified.rows; j++) {
-        const px = simplified.data32S[2 * j];
-        const py = simplified.data32S[2 * j + 1];
-        points[j] = [px * mmPerPx, py * mmPerPx];
-        sx += px; sy += py;
+        points[j] = [
+          simplified.data32S[2 * j] * mmPerPx,
+          simplified.data32S[2 * j + 1] * mmPerPx,
+        ];
       }
-      const cx = simplified.rows ? (sx / simplified.rows) * mmPerPx : 0;
-      const cy = simplified.rows ? (sy / simplified.rows) * mmPerPx : 0;
+      if (minFeatureMm > 0) points = collapseShortEdges(points, minFeatureMm);
+
+      let sx = 0, sy = 0;
+      for (const p of points) { sx += p[0]; sy += p[1]; }
+      const cx = points.length ? sx / points.length : 0;
+      const cy = points.length ? sy / points.length : 0;
 
       out.push({
         points,
@@ -447,6 +455,70 @@ async function handleExtractContours(payload) {
   const result = extractContours(payload);
   lastTrace = result;
   return result;
+}
+
+// --- Geometry helpers ---------------------------------------------------
+
+// Intersect line through p1-p2 with line through p3-p4. Returns null when
+// lines are parallel.
+function lineIntersect(p1, p2, p3, p4) {
+  const x1 = p1[0], y1 = p1[1];
+  const x2 = p2[0], y2 = p2[1];
+  const x3 = p3[0], y3 = p3[1];
+  const x4 = p4[0], y4 = p4[1];
+  const denom = (x1 - x2) * (y3 - y4) - (y1 - y2) * (x3 - x4);
+  if (Math.abs(denom) < 1e-9) return null;
+  const t = ((x1 - x3) * (y3 - y4) - (y1 - y3) * (x3 - x4)) / denom;
+  return [x1 + t * (x2 - x1), y1 + t * (y2 - y1)];
+}
+
+// Collapse edges shorter than minLen by extending the two adjacent edges
+// to their intersection — exactly what the user asked for: "if shorter
+// we can just bump the straight line out a bit". When neighbors are
+// near-parallel (intersection far away), fall back to the midpoint of
+// the short edge so we don't create a spike.
+function collapseShortEdges(points, minLen) {
+  if (!points || points.length < 4 || minLen <= 0) return points;
+  let pts = points.slice();
+  const farCap = minLen * 8;          // reject runaway intersections
+  let safety = pts.length * 4;        // bound the pass count
+
+  while (safety-- > 0 && pts.length >= 4) {
+    const N = pts.length;
+    let minIdx = -1, minD = Infinity;
+    for (let i = 0; i < N; i++) {
+      const a = pts[i], b = pts[(i + 1) % N];
+      const d = Math.hypot(b[0] - a[0], b[1] - a[1]);
+      if (d < minD) { minD = d; minIdx = i; }
+    }
+    if (minD >= minLen) break;
+
+    const prev = pts[(minIdx - 1 + N) % N];
+    const a = pts[minIdx];
+    const b = pts[(minIdx + 1) % N];
+    const next = pts[(minIdx + 2) % N];
+
+    const mid = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+    const ix = lineIntersect(prev, a, b, next);
+    let merged = mid;
+    if (ix && Number.isFinite(ix[0]) && Number.isFinite(ix[1])) {
+      const dToMid = Math.hypot(ix[0] - mid[0], ix[1] - mid[1]);
+      if (dToMid <= farCap) merged = ix;
+    }
+
+    // Replace the two vertices a, b with the merged point. Wrap-around
+    // case: minIdx is the last index — drop pts[N-1] and pts[0], unshift
+    // merged.
+    if (minIdx + 1 < N) {
+      pts.splice(minIdx, 2, merged);
+    } else {
+      pts.shift();
+      pts.pop();
+      pts.unshift(merged);
+    }
+  }
+
+  return pts;
 }
 
 // --- Toolpath generation (polygon offset) -------------------------------
