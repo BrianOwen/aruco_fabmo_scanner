@@ -10,6 +10,61 @@
   <link rel="stylesheet" href="../ui_testbed/themes/theme-picker.css">
   <link rel="stylesheet" href="styles.css">
   <link rel="stylesheet" href="theme-bridge.css">
+  <!-- In-page error catcher (runs before any module loads). Surfaces JS errors,
+       module load failures, and unhandled promise rejections to the page so
+       they can be diagnosed without DevTools. -->
+  <script>
+    (function () {
+      var seen = [];
+      function ensureBanner() {
+        var b = document.getElementById('errorBanner');
+        if (b) return b;
+        if (!document.body) {
+          // body not yet parsed — wait for it
+          document.addEventListener('DOMContentLoaded', flush);
+          return null;
+        }
+        b = document.createElement('div');
+        b.id = 'errorBanner';
+        b.setAttribute(
+          'style',
+          'position:fixed;top:0;left:0;right:0;z-index:99999;' +
+          'background:#7a1d1d;color:#fff;padding:10px 14px;' +
+          'font:13px/1.4 monospace;white-space:pre-wrap;' +
+          'border-bottom:2px solid #c33;max-height:50vh;overflow:auto;'
+        );
+        document.body.insertBefore(b, document.body.firstChild);
+        return b;
+      }
+      function flush() {
+        var b = ensureBanner();
+        if (!b) return;
+        b.textContent = seen.map(function (m, i) { return (i + 1) + '. ' + m; }).join('\n\n');
+      }
+      function record(label, msg) {
+        seen.push('[' + label + '] ' + msg);
+        flush();
+        try { console.error(label, msg); } catch (e) {}
+      }
+      window.addEventListener('error', function (e) {
+        // Resource load errors (script/img/link) have no message but a target.
+        if (e.target && e.target !== window && e.target.tagName) {
+          var t = e.target;
+          var url = t.src || t.href || '(no url)';
+          record('load error', t.tagName + ' failed to load: ' + url);
+          return;
+        }
+        var msg = e.message || (e.error && e.error.message) || 'Script error';
+        var where = e.filename ? ' @ ' + e.filename + ':' + e.lineno + ':' + e.colno : '';
+        record('error', msg + where);
+      }, true);
+      window.addEventListener('unhandledrejection', function (e) {
+        var r = e.reason;
+        var msg = (r && (r.stack || r.message)) || String(r);
+        record('unhandled rejection', msg);
+      });
+    })();
+  </script>
   <script async src="https://cdn.jsdelivr.net/npm/@techstark/opencv-js@4.10.0-release.1/dist/opencv.js"></script>
   <script src="/shared/fabmo-bridge.js"></script>
 </head>
@@ -23,7 +78,7 @@
       <div class="sb-brand">
         <a href="/"><img src="../ui_testbed/SBLogo Crop.png" alt="ShopBot Labs" class="sidebar-logo sb-brand-logo"></a>
         <span class="sb-brand-name">ArUco Scanner</span>
-        <span class="app-version">v0.1</span>
+        <span class="app-version">v0.2</span>
       </div>
     </div>
 
