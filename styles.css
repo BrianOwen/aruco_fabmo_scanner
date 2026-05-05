@@ -12,6 +12,11 @@ body {
   display: grid;
   grid-template-columns: 320px 1fr;
   grid-template-rows: 1fr;
+  /* Theme picker injects a fixed 32 px top bar (--sb-topbar-h, defined in
+     ../ui_testbed/themes/theme-picker.css). Push the whole grid below it
+     so the view-tab row and sidebar header aren't covered. */
+  padding-top: var(--sb-topbar-h, 32px);
+  box-sizing: border-box;
 }
 
 #sidebar {
@@ -234,6 +239,7 @@ body {
 
 .view-tabs {
   display: flex;
+  flex-wrap: wrap;
   gap: 0;
   background: var(--bg-toolbar, #2a2a2a);
   border-bottom: 1px solid var(--border-color, #333);
