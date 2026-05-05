@@ -227,20 +227,27 @@ function rectify(srcMat, configs, options) {
     const dotsPerMmOut = dpi / 25.4;
 
     let xy_c = null, uv_c = null;
+    let refineApplied = false;
     if (refine) {
-      const refined = refineCorners(gray, H, frameCfg);
-      xy_c = refined.xy;
-      uv_c = refined.uv;
-      const xyCMat = pointsToMat(xy_c);
-      const uvCMat = pointsToMat(uv_c);
-      const HFine = cv.findHomography(xyCMat, uvCMat, 0);
-      xyCMat.delete();
-      uvCMat.delete();
-      if (!HFine.empty()) {
-        H.delete();
-        projFine = HFine;
+      if (typeof cv.cornerSubPix !== 'function') {
+        // techstark/opencv-js@4.10 doesn't expose cornerSubPix. Fall back to
+        // ArUco-only homography. Caller is informed via refineApplied=false.
       } else {
-        HFine.delete();
+        const refined = refineCorners(gray, H, frameCfg);
+        xy_c = refined.xy;
+        uv_c = refined.uv;
+        const xyCMat = pointsToMat(xy_c);
+        const uvCMat = pointsToMat(uv_c);
+        const HFine = cv.findHomography(xyCMat, uvCMat, 0);
+        xyCMat.delete();
+        uvCMat.delete();
+        if (!HFine.empty()) {
+          H.delete();
+          projFine = HFine;
+          refineApplied = true;
+        } else {
+          HFine.delete();
+        }
       }
     }
 
@@ -255,6 +262,7 @@ function rectify(srcMat, configs, options) {
       mat: out,
       dpi,
       frameName,
+      refineApplied,
       detection: { arucoUV: uv_a, cornerUV: uv_c },
     };
   } finally {
@@ -298,6 +306,7 @@ async function handleRectify({ imageBitmap, configs, options }) {
       imageData,
       dpi: result.dpi,
       frameName: result.frameName,
+      refineApplied: result.refineApplied,
       detection: result.detection,
     };
   } finally {
