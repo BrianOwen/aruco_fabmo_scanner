@@ -124,17 +124,22 @@ function findSelfIntersections(ring) {
  * For each crossing, extract the two loops on either side, then recurse
  * on any that still self-intersect.
  */
+// Total-call budget for splitToSimple recursion. Each level can spawn up
+// to 2*crossings candidates, so even with depth and crossing caps the
+// branching factor explodes. A flat budget across the whole recursion
+// tree is the only reliable guard. 200 calls is plenty for any normal
+// CAM scenario.
+const _splitBudget = { remaining: 0 };
+
 function splitToSimple(ring, depth) {
-  if (depth > 12) return [ring]; // safety limit (was 20 — too generous for
-                                 // pathologically self-intersecting offsets
-                                 // from complex traced silhouettes)
+  if (_splitBudget.remaining <= 0) return [ring];
+  _splitBudget.remaining--;
+  if (depth > 8) return [ring]; // depth bound (depth × breadth would still
+                                // be too much without the budget above)
 
   const crossings = findSelfIntersections(ring);
   if (crossings.length === 0) return [ring]; // already simple
-  // Crossing-count guard: each crossing spawns 2 candidates per level, so
-  // exponential growth blows up fast. Many crossings = degenerate input;
-  // bail out and let upstream cleaning fix it.
-  if (crossings.length > 32) return [ring];
+  if (crossings.length > 16) return [ring]; // many crossings ⇒ degenerate
 
   const n = ring.length;
   const candidates = [];
@@ -180,6 +185,12 @@ function splitToSimple(ring, depth) {
  */
 function splitAtIntersections(ring, crossings, originalBoundary, expectPositive, returnAll) {
   if (crossings.length === 0) return [ring];
+
+  // Reset the recursion budget at every top-level call. Depth=8 and
+  // crossings≤16 give an upper bound of ~32^8 candidate calls in the
+  // pathological worst case; 200 is comfortable for normal inputs and
+  // hard-stops the runaway.
+  _splitBudget.remaining = 200;
 
   // Recursively split a ring at its self-intersections until all
   // resulting loops are simple (non-self-intersecting).
