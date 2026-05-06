@@ -633,8 +633,18 @@ function applyRectilinearCarve(poly, carve) {
   const result = [];
   for (let i = 0; i < N; i++) {
     if (i === edgeIdx) {
-      if (!snapStart) result.push(poly[i]);
-      result.push(ps, pi1, pi2, pe);
+      // When snapStart is true the carve begins exactly at a, which means
+      // the previous edge should connect directly to pi1. Pushing both a
+      // and ps (which equals a) would create a 180° reversal sliver, so
+      // skip both. Same logic for snapEnd / pe / b.
+      if (!snapStart) {
+        result.push(poly[i]); // a
+        result.push(ps);
+      }
+      result.push(pi1, pi2);
+      if (!snapEnd) {
+        result.push(pe);
+      }
     } else if (i === (edgeIdx + 1) % N) {
       if (!snapEnd) result.push(poly[i]);
     } else {
@@ -663,10 +673,12 @@ function rectilinearOutline(silhouette, minSegmentMm) {
 
   const sampleStep = minSegmentMm / 4;
   const safetyMm = 0.2;
-  const maxIters = 250;
+  const maxIters = 200;
+  const maxVerts = 600;
   let iters = 0;
 
   for (iters = 0; iters < maxIters; iters++) {
+    if (poly.length >= maxVerts) break; // pathological-growth guard
     let bestCarve = null;
     let bestArea = 0;
 

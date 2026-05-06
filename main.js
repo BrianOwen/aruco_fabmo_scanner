@@ -84,10 +84,19 @@ function ensureWorker() {
   return workerPromise;
 }
 
-function callWorkerVia(worker, type, payload, transfer = []) {
+function callWorkerVia(worker, type, payload, transfer = [], timeoutMs = 60000) {
   return new Promise((resolve, reject) => {
     const id = ++nextMsgId;
-    pending.set(id, { resolve, reject });
+    const timer = setTimeout(() => {
+      if (pending.has(id)) {
+        pending.delete(id);
+        reject(new Error(`Worker call '${type}' timed out after ${timeoutMs / 1000}s`));
+      }
+    }, timeoutMs);
+    pending.set(id, {
+      resolve: (v) => { clearTimeout(timer); resolve(v); },
+      reject: (e) => { clearTimeout(timer); reject(e); },
+    });
     worker.postMessage({ id, type, payload }, transfer);
   });
 }
