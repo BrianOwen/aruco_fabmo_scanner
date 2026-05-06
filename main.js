@@ -378,6 +378,7 @@ function readTraceParams() {
     minAreaMm2: parseFloat($('minAreaMm2').value) || 0,
     simplifyMm: parseFloat($('simplifyMm').value) || 0,
     minFeatureMm: parseFloat($('minFeatureMm').value) || 0,
+    outlineMode: $('outlineMode').value || 'polygon',
   };
 }
 
@@ -393,11 +394,17 @@ async function runTrace() {
     // drawPreview is called from runToolpath below (which always runs after
     // trace), so the preview draws contours + toolpath in a single pass.
     const totalAreaMm2 = trace.contours.reduce((s, c) => s + c.areaMm2, 0);
-    $('traceInfo').classList.remove('hidden');
-    $('traceInfo').textContent =
-      `Contours:    ${trace.contours.length}\n` +
+    const totalVerts = trace.contours.reduce((s, c) => s + c.points.length, 0);
+    let info =
+      `Mode:        ${trace.outlineMode}\n` +
+      `Contours:    ${trace.contours.length}` + (trace.contours.length ? ` (${totalVerts} verts total)` : '') + `\n` +
       `Otsu thr:    ${trace.otsuValue}  (applied ${trace.appliedThresh})\n` +
       `Total area:  ${Math.round(totalAreaMm2)} mm²`;
+    if (trace.outlineMode === 'rectilinear') {
+      info += `\nCarves:      ${trace.rectilinearIters}`;
+    }
+    $('traceInfo').classList.remove('hidden');
+    $('traceInfo').textContent = info;
     $('downloadSvgBtn').disabled = trace.contours.length === 0;
     await runToolpath();
   } catch (err) {
@@ -686,6 +693,7 @@ function wireTraceControls() {
   for (const id of ['minAreaMm2', 'simplifyMm', 'minFeatureMm']) {
     $(id).addEventListener('input', scheduleTrace);
   }
+  $('outlineMode').addEventListener('change', scheduleTrace);
   $('downloadSvgBtn').addEventListener('click', downloadSvg);
   $('toolDiameterMm').addEventListener('input', scheduleToolpath);
 }

@@ -369,6 +369,7 @@ function extractContours(params) {
   const {
     blurPx, thresholdOffset, morphClosePx,
     minAreaMm2, simplifyMm, minFeatureMm = 0,
+    outlineMode = 'polygon',
   } = params;
   const { mat: srcRgba, mmPerPx } = lastRectified;
   const widthMm = srcRgba.cols * mmPerPx;
@@ -454,12 +455,49 @@ function extractContours(params) {
     // Sort largest-first so labels are consistently ordered.
     out.sort((a, b) => b.areaMm2 - a.areaMm2);
 
+    // Rectilinear outline mode: replace the contour list with a single
+    // axis-aligned polygon refined from the smallest-bbox contour.
+    let rectilinearIters = 0;
+    if (outlineMode === 'rectilinear' && out.length > 0) {
+      const minSeg = minFeatureMm > 0 ? minFeatureMm : 6.35;
+
+      // Pick contour with smallest bounding-box area (per spec: "smallest
+      // closed figure on the page" — filters out the frame/junk which
+      // typically have larger bboxes).
+      let target = out[0];
+      let targetBbox = bboxArea(target.points);
+      for (let i = 1; i < out.length; i++) {
+        const bb = bboxArea(out[i].points);
+        if (bb < targetBbox) { target = out[i]; targetBbox = bb; }
+      }
+
+      const { poly: rect, iters } = rectilinearOutline(target.points, minSeg);
+      rectilinearIters = iters;
+
+      // Recompute area + centroid for the new polygon.
+      let area = 0;
+      for (let i = 0; i < rect.length; i++) {
+        const p = rect[i], q = rect[(i + 1) % rect.length];
+        area += p[0] * q[1] - q[0] * p[1];
+      }
+      area = Math.abs(area) / 2;
+      let sx = 0, sy = 0;
+      for (const p of rect) { sx += p[0]; sy += p[1]; }
+      const cx = rect.length ? sx / rect.length : 0;
+      const cy = rect.length ? sy / rect.length : 0;
+
+      out.length = 0;
+      out.push({ points: rect, areaMm2: area, centroidMm: [cx, cy] });
+    }
+
     return {
       contours: out,
       widthMm,
       heightMm,
       otsuValue,
       appliedThresh: finalThresh,
+      outlineMode,
+      rectilinearIters,
     };
   } finally {
     gray.delete();
@@ -476,6 +514,191 @@ async function handleExtractContours(payload) {
   const result = extractContours(payload);
   lastTrace = result;
   return result;
+}
+
+// --- Rectilinear outline ------------------------------------------------
+//
+// Iteratively refine an axis-aligned bounding rectangle into a rectilinear
+// polygon that approaches the silhouette from outside. Each iteration:
+//   1. For every edge of the current polygon, compute the perpendicular
+//      "gap" function inward to the silhouette via ray casting.
+//   2. Find the edge & range that admit the largest rectangular carve
+//      (max width × min depth) subject to the min-segment rule:
+//         - notch width  ≥ minSegmentMm
+//         - notch depth  ≥ minSegmentMm
+//         - leading remnant of the edge: 0 OR ≥ minSegmentMm
+//         - trailing remnant of the edge: 0 OR ≥ minSegmentMm
+//   3. Apply the carve (replaces the edge with up to 4 new vertices).
+// Stop when no edge can fit a valid carve. Output is always strictly
+// outside the silhouette (oversize-friendly, per the foam-pocket rule).
+
+function bboxArea(pts) {
+  let xmin = Infinity, xmax = -Infinity, ymin = Infinity, ymax = -Infinity;
+  for (const [x, y] of pts) {
+    if (x < xmin) xmin = x;
+    if (x > xmax) xmax = x;
+    if (y < ymin) ymin = y;
+    if (y > ymax) ymax = y;
+  }
+  return (xmax - xmin) * (ymax - ymin);
+}
+
+// First positive t where ray (rx,ry)+t·(rdx,rdy) hits any silhouette edge,
+// or maxT if none. Bounded by maxT so a missing-silhouette ray returns a
+// large but finite distance.
+function rayDistToSilhouette(rx, ry, rdx, rdy, silh, maxT) {
+  let minT = maxT;
+  const N = silh.length;
+  for (let i = 0; i < N; i++) {
+    const p1 = silh[i];
+    const p2 = silh[(i + 1) % N];
+    const ex = p2[0] - p1[0];
+    const ey = p2[1] - p1[1];
+    const det = ex * rdy - rdx * ey;
+    if (Math.abs(det) < 1e-9) continue;
+    const px = p1[0] - rx;
+    const py = p1[1] - ry;
+    const t = (ex * py - px * ey) / det;
+    const u = (rdx * py - rdy * px) / det;
+    if (t >= 0 && t < minT && u >= 0 && u <= 1) {
+      minT = t;
+    }
+  }
+  return minT;
+}
+
+function computeBestCarveForEdge(a, b, silh, minSegMm, sampleStep, safetyMm) {
+  const dx = b[0] - a[0];
+  const dy = b[1] - a[1];
+  const length = Math.abs(dx) + Math.abs(dy);
+  if (length < 2 * minSegMm + sampleStep) return null;
+
+  // Edge direction (sdx,sdy) and inward normal (idx_,idy_) for a CW polygon
+  // in image coords. Inward = rotate edge direction 90° CCW in image coords
+  // = (-dir.y, dir.x).
+  let sdx, sdy, idx_, idy_;
+  if (dx > 0 && dy === 0) { sdx = 1;  sdy = 0;  idx_ = 0;  idy_ = 1;  }
+  else if (dx === 0 && dy > 0) { sdx = 0;  sdy = 1;  idx_ = -1; idy_ = 0; }
+  else if (dx < 0 && dy === 0) { sdx = -1; sdy = 0;  idx_ = 0;  idy_ = -1; }
+  else if (dx === 0 && dy < 0) { sdx = 0;  sdy = -1; idx_ = 1;  idy_ = 0;  }
+  else return null;
+
+  const numSamples = Math.floor(length / sampleStep) + 1;
+  const gaps = new Array(numSamples);
+  const maxRayT = length * 4 + 100; // generous bound
+  for (let s = 0; s < numSamples; s++) {
+    const dist = Math.min(s * sampleStep, length);
+    const sx = a[0] + sdx * dist;
+    const sy = a[1] + sdy * dist;
+    gaps[s] = rayDistToSilhouette(sx, sy, idx_, idy_, silh, maxRayT);
+  }
+
+  const minSegSamples = Math.max(2, Math.ceil(minSegMm / sampleStep));
+  const lastIdx = numSamples - 1;
+
+  // Valid endpoint indices: 0/lastIdx (snap) or anywhere ≥minSegSamples from each end.
+  const aCands = [0];
+  for (let s = minSegSamples; s <= lastIdx - minSegSamples; s++) aCands.push(s);
+  const bCands = new Set([lastIdx]);
+  for (let s = minSegSamples; s <= lastIdx - minSegSamples; s++) bCands.add(s);
+
+  let bestSa = -1, bestSb = -1, bestDepth = 0, bestArea = 0;
+  for (const sa of aCands) {
+    let minGap = gaps[sa];
+    for (let sb = sa + 1; sb <= lastIdx; sb++) {
+      if (gaps[sb] < minGap) minGap = gaps[sb];
+      if (!bCands.has(sb)) continue;
+      if (sb - sa < minSegSamples) continue;
+      const depth = minGap - safetyMm;
+      if (depth < minSegMm) continue;
+      const w = (sb - sa) * sampleStep;
+      const area = w * depth;
+      if (area > bestArea) {
+        bestArea = area;
+        bestSa = sa;
+        bestSb = sb;
+        bestDepth = depth;
+      }
+    }
+  }
+  if (bestArea === 0) return null;
+
+  return {
+    sStart: Math.min(bestSa * sampleStep, length),
+    sEnd: Math.min(bestSb * sampleStep, length),
+    depth: bestDepth,
+    width: (bestSb - bestSa) * sampleStep,
+    sdx, sdy, idx_, idy_,
+    snapStart: bestSa === 0,
+    snapEnd: bestSb === lastIdx,
+  };
+}
+
+function applyRectilinearCarve(poly, carve) {
+  const N = poly.length;
+  const { edgeIdx, sStart, sEnd, depth, sdx, sdy, idx_, idy_, snapStart, snapEnd } = carve;
+  const a = poly[edgeIdx];
+  const ps = [a[0] + sdx * sStart, a[1] + sdy * sStart];
+  const pe = [a[0] + sdx * sEnd,   a[1] + sdy * sEnd];
+  const pi1 = [ps[0] + idx_ * depth, ps[1] + idy_ * depth];
+  const pi2 = [pe[0] + idx_ * depth, pe[1] + idy_ * depth];
+
+  const result = [];
+  for (let i = 0; i < N; i++) {
+    if (i === edgeIdx) {
+      if (!snapStart) result.push(poly[i]);
+      result.push(ps, pi1, pi2, pe);
+    } else if (i === (edgeIdx + 1) % N) {
+      if (!snapEnd) result.push(poly[i]);
+    } else {
+      result.push(poly[i]);
+    }
+  }
+  return result;
+}
+
+function rectilinearOutline(silhouette, minSegmentMm) {
+  let xmin = Infinity, xmax = -Infinity, ymin = Infinity, ymax = -Infinity;
+  for (const [x, y] of silhouette) {
+    if (x < xmin) xmin = x;
+    if (x > xmax) xmax = x;
+    if (y < ymin) ymin = y;
+    if (y > ymax) ymax = y;
+  }
+
+  // Polygon CW in image coords (y down): TL → TR → BR → BL.
+  let poly = [
+    [xmin, ymin],
+    [xmax, ymin],
+    [xmax, ymax],
+    [xmin, ymax],
+  ];
+
+  const sampleStep = minSegmentMm / 4;
+  const safetyMm = 0.2;
+  const maxIters = 250;
+  let iters = 0;
+
+  for (iters = 0; iters < maxIters; iters++) {
+    let bestCarve = null;
+    let bestArea = 0;
+
+    for (let i = 0; i < poly.length; i++) {
+      const a = poly[i];
+      const b = poly[(i + 1) % poly.length];
+      const c = computeBestCarveForEdge(a, b, silhouette, minSegmentMm, sampleStep, safetyMm);
+      if (!c) continue;
+      const area = c.width * c.depth;
+      if (area > bestArea) {
+        bestArea = area;
+        bestCarve = { ...c, edgeIdx: i };
+      }
+    }
+    if (!bestCarve) break;
+    poly = applyRectilinearCarve(poly, bestCarve);
+  }
+
+  return { poly, iters };
 }
 
 // --- Geometry helpers ---------------------------------------------------

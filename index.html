@@ -80,7 +80,7 @@
       <div class="sb-brand">
         <a href="/"><img src="../ui_testbed/SBLogo Crop.png" alt="ShopBot Labs" class="sidebar-logo sb-brand-logo"></a>
         <span class="sb-brand-name">ArUco Scanner</span>
-        <span class="app-version">v0.17</span>
+        <span class="app-version">v0.18</span>
       </div>
     </div>
 
@@ -161,6 +161,12 @@
     <section class="control-section sb-section hidden" id="traceSection">
       <h2 class="sb-section-title">Trace</h2>
       <div class="input-grid">
+        <label>Outline:</label>
+        <select id="outlineMode">
+          <option value="polygon" selected>Polygon</option>
+          <option value="rectilinear">Rectilinear</option>
+        </select>
+
         <label>Blur:</label>
         <div class="slider-row">
           <input type="range" id="blurPx" min="0" max="15" step="1" value="5">
