@@ -455,39 +455,26 @@ function extractContours(params) {
     // Sort largest-first so labels are consistently ordered.
     out.sort((a, b) => b.areaMm2 - a.areaMm2);
 
-    // Rectilinear outline mode: replace the contour list with a single
-    // axis-aligned polygon refined from the smallest-bbox contour.
+    // Rectilinear outline mode: refine each contour into its own
+    // axis-aligned polygon. Filtering of which to actually keep happens
+    // on the main thread via click-to-toggle.
     let rectilinearIters = 0;
     if (outlineMode === 'rectilinear' && out.length > 0) {
       const minSeg = minFeatureMm > 0 ? minFeatureMm : 6.35;
-
-      // Pick contour with smallest bounding-box area (per spec: "smallest
-      // closed figure on the page" — filters out the frame/junk which
-      // typically have larger bboxes).
-      let target = out[0];
-      let targetBbox = bboxArea(target.points);
-      for (let i = 1; i < out.length; i++) {
-        const bb = bboxArea(out[i].points);
-        if (bb < targetBbox) { target = out[i]; targetBbox = bb; }
+      for (const c of out) {
+        const { poly: rect, iters } = rectilinearOutline(c.points, minSeg);
+        c.points = rect;
+        let area = 0;
+        for (let i = 0; i < rect.length; i++) {
+          const p = rect[i], q = rect[(i + 1) % rect.length];
+          area += p[0] * q[1] - q[0] * p[1];
+        }
+        c.areaMm2 = Math.abs(area) / 2;
+        let sx = 0, sy = 0;
+        for (const p of rect) { sx += p[0]; sy += p[1]; }
+        c.centroidMm = rect.length ? [sx / rect.length, sy / rect.length] : [0, 0];
+        rectilinearIters += iters;
       }
-
-      const { poly: rect, iters } = rectilinearOutline(target.points, minSeg);
-      rectilinearIters = iters;
-
-      // Recompute area + centroid for the new polygon.
-      let area = 0;
-      for (let i = 0; i < rect.length; i++) {
-        const p = rect[i], q = rect[(i + 1) % rect.length];
-        area += p[0] * q[1] - q[0] * p[1];
-      }
-      area = Math.abs(area) / 2;
-      let sx = 0, sy = 0;
-      for (const p of rect) { sx += p[0]; sy += p[1]; }
-      const cx = rect.length ? sx / rect.length : 0;
-      const cy = rect.length ? sy / rect.length : 0;
-
-      out.length = 0;
-      out.push({ points: rect, areaMm2: area, centroidMm: [cx, cy] });
     }
 
     return {
@@ -788,10 +775,15 @@ function collapseShortEdges(points, minLen) {
 
 // --- Toolpath generation (polygon offset) -------------------------------
 
-function generateToolpath({ toolDiameterMm }) {
-  if (!lastTrace) throw new Error('No trace yet — run extractContours first.');
+function generateToolpath({ toolDiameterMm, contours }) {
+  // contours: array of { points: [[x_mm, y_mm], …] } — usually the kept
+  // subset filtered on the main thread.
+  if (!contours || contours.length === 0) {
+    if (!lastTrace) throw new Error('No trace yet — run extractContours first.');
+    contours = lastTrace.contours;
+  }
   if (!toolDiameterMm || toolDiameterMm <= 0) {
-    return { paths: [], inputCount: lastTrace.contours.length, outputCount: 0 };
+    return { paths: [], inputCount: contours.length, outputCount: 0 };
   }
 
   // clipper works in integer coordinates; scale mm × 1000 → micrometers.
@@ -800,8 +792,8 @@ function generateToolpath({ toolDiameterMm }) {
   const arcTolScaled = 0.05 * SCALE; // 0.05 mm arc-approximation tolerance
 
   const inputPaths = [];
-  for (const c of lastTrace.contours) {
-    if (c.points.length < 3) continue;
+  for (const c of contours) {
+    if (!c.points || c.points.length < 3) continue;
     inputPaths.push(c.points.map(p => ({
       X: Math.round(p[0] * SCALE),
       Y: Math.round(p[1] * SCALE),

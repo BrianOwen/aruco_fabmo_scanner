@@ -188,6 +188,99 @@ function drawRectified() {
   canvas.getContext('2d').putImageData(imageData, 0, 0);
 }
 
+function keptContours() {
+  return state.trace ? state.trace.contours.filter(c => c.kept !== false) : [];
+}
+
+function pointInPolygon(px, py, pts) {
+  let inside = false;
+  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+    const xi = pts[i][0], yi = pts[i][1];
+    const xj = pts[j][0], yj = pts[j][1];
+    if (((yi > py) !== (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi) + xi)) {
+      inside = !inside;
+    }
+  }
+  return inside;
+}
+
+// Map a mouse event on a canvas (which is rendered with object-fit:contain,
+// so the displayed area is letterboxed inside the element box) to canvas
+// pixel coordinates. Returns null if the click landed in the letterbox.
+function canvasEventToPixel(canvas, e) {
+  const rect = canvas.getBoundingClientRect();
+  const cx = e.clientX - rect.left;
+  const cy = e.clientY - rect.top;
+  const aspectImg = canvas.width / canvas.height;
+  const aspectBox = rect.width / rect.height;
+  let dispW, dispH, offX, offY;
+  if (aspectImg > aspectBox) {
+    dispW = rect.width;
+    dispH = rect.width / aspectImg;
+    offX = 0;
+    offY = (rect.height - dispH) / 2;
+  } else {
+    dispH = rect.height;
+    dispW = rect.height * aspectImg;
+    offX = (rect.width - dispW) / 2;
+    offY = 0;
+  }
+  if (cx < offX || cx > offX + dispW) return null;
+  if (cy < offY || cy > offY + dispH) return null;
+  return {
+    px: (cx - offX) * canvas.width / dispW,
+    py: (cy - offY) * canvas.height / dispH,
+  };
+}
+
+function handleTraceClick(e) {
+  if (!state.result || !state.trace) return;
+  const canvas = $('traceCanvas');
+  const pos = canvasEventToPixel(canvas, e);
+  if (!pos) return;
+  const pxPerMm = state.result.dpi / 25.4;
+  const mmX = pos.px / pxPerMm;
+  const mmY = pos.py / pxPerMm;
+
+  // Hit-test smallest containing contour (innermost wins when nested).
+  let hitIdx = -1;
+  let hitArea = Infinity;
+  for (let i = 0; i < state.trace.contours.length; i++) {
+    const c = state.trace.contours[i];
+    if (pointInPolygon(mmX, mmY, c.points) && c.areaMm2 < hitArea) {
+      hitArea = c.areaMm2;
+      hitIdx = i;
+    }
+  }
+  if (hitIdx < 0) return;
+
+  const c = state.trace.contours[hitIdx];
+  c.kept = c.kept === false; // toggle (false → true, anything else → false)
+
+  drawTraceOverlay();
+  drawPreview();
+  updateTraceInfo();
+  $('downloadSvgBtn').disabled = keptContours().length === 0;
+  runToolpath();
+}
+
+function updateTraceInfo() {
+  if (!state.trace) return;
+  const totalAreaMm2 = state.trace.contours.reduce((s, c) => s + c.areaMm2, 0);
+  const totalVerts = state.trace.contours.reduce((s, c) => s + c.points.length, 0);
+  const keptCount = keptContours().length;
+  let info =
+    `Mode:        ${state.trace.outlineMode}\n` +
+    `Contours:    ${state.trace.contours.length}  (${keptCount} kept, ${totalVerts} verts)\n` +
+    `Otsu thr:    ${state.trace.otsuValue}  (applied ${state.trace.appliedThresh})\n` +
+    `Total area:  ${Math.round(totalAreaMm2)} mm²`;
+  if (state.trace.outlineMode === 'rectilinear') {
+    info += `\nCarves:      ${state.trace.rectilinearIters}`;
+  }
+  info += `\n\nClick contours in this view to toggle kept/skipped.`;
+  $('traceInfo').textContent = info;
+}
+
 function drawTraceOverlay() {
   if (!state.result || !state.trace) return;
   const canvas = $('traceCanvas');
@@ -202,12 +295,12 @@ function drawTraceOverlay() {
   ctx.fillRect(0, 0, canvas.width, canvas.height);
 
   const pxPerMm = dpi / 25.4;
-  ctx.strokeStyle = 'rgba(0, 220, 255, 0.95)';
-  ctx.fillStyle = 'rgba(0, 220, 255, 0.18)';
-  ctx.lineWidth = Math.max(2, canvas.width / 800);
+  const lineW = Math.max(2, canvas.width / 800);
 
+  // Two passes: rejected contours first (drawn faintly), kept on top.
   for (const c of state.trace.contours) {
     if (c.points.length < 2) continue;
+    const isKept = c.kept !== false;
     ctx.beginPath();
     for (let i = 0; i < c.points.length; i++) {
       const px = c.points[i][0] * pxPerMm;
@@ -215,22 +308,35 @@ function drawTraceOverlay() {
       if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
     }
     ctx.closePath();
-    ctx.fill();
-    ctx.stroke();
+    if (isKept) {
+      ctx.strokeStyle = 'rgba(0, 220, 255, 0.95)';
+      ctx.fillStyle = 'rgba(0, 220, 255, 0.18)';
+      ctx.lineWidth = lineW;
+      ctx.setLineDash([]);
+      ctx.fill();
+      ctx.stroke();
+    } else {
+      ctx.strokeStyle = 'rgba(180, 180, 180, 0.6)';
+      ctx.lineWidth = Math.max(1, lineW * 0.6);
+      ctx.setLineDash([lineW * 3, lineW * 2]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
   }
 
-  ctx.fillStyle = 'rgba(255, 255, 255, 0.95)';
-  ctx.strokeStyle = 'rgba(0, 0, 0, 0.85)';
   ctx.font = `${Math.max(14, canvas.width / 80)}px monospace`;
   ctx.lineWidth = 3;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   for (const c of state.trace.contours) {
     if (!c.centroidMm) continue;
+    const isKept = c.kept !== false;
+    ctx.fillStyle = isKept ? 'rgba(255, 255, 255, 0.95)' : 'rgba(180, 180, 180, 0.6)';
+    ctx.strokeStyle = 'rgba(0, 0, 0, 0.85)';
     const px = c.centroidMm[0] * pxPerMm;
     const py = c.centroidMm[1] * pxPerMm;
     const label = `${Math.round(c.areaMm2)} mm²`;
-    ctx.strokeText(label, px, py);
+    if (isKept) ctx.strokeText(label, px, py);
     ctx.fillText(label, px, py);
   }
   ctx.textAlign = 'start';
@@ -254,12 +360,13 @@ function drawPreview() {
 
   const pxPerMm = dpi / 25.4;
 
-  // Contour layer.
+  // Contour layer (kept only — rejected contours don't render in Preview
+  // since the SVG export and toolpath only see kept contours too).
   ctx.strokeStyle = 'black';
   ctx.lineWidth = Math.max(2, canvas.width / 1000);
   ctx.lineJoin = 'round';
   ctx.lineCap = 'round';
-  for (const c of state.trace.contours) {
+  for (const c of keptContours()) {
     if (c.points.length < 2) continue;
     ctx.beginPath();
     for (let i = 0; i < c.points.length; i++) {
@@ -388,24 +495,17 @@ async function runTrace() {
   try {
     const params = readTraceParams();
     const trace = await callWorker('extractContours', params);
+    // Initialize kept = true for all contours. (Resets on every re-trace
+    // — sliders or mode change wipe selection.)
+    for (const c of trace.contours) c.kept = true;
     state.trace = trace;
 
     drawTraceOverlay();
     // drawPreview is called from runToolpath below (which always runs after
     // trace), so the preview draws contours + toolpath in a single pass.
-    const totalAreaMm2 = trace.contours.reduce((s, c) => s + c.areaMm2, 0);
-    const totalVerts = trace.contours.reduce((s, c) => s + c.points.length, 0);
-    let info =
-      `Mode:        ${trace.outlineMode}\n` +
-      `Contours:    ${trace.contours.length}` + (trace.contours.length ? ` (${totalVerts} verts total)` : '') + `\n` +
-      `Otsu thr:    ${trace.otsuValue}  (applied ${trace.appliedThresh})\n` +
-      `Total area:  ${Math.round(totalAreaMm2)} mm²`;
-    if (trace.outlineMode === 'rectilinear') {
-      info += `\nCarves:      ${trace.rectilinearIters}`;
-    }
     $('traceInfo').classList.remove('hidden');
-    $('traceInfo').textContent = info;
-    $('downloadSvgBtn').disabled = trace.contours.length === 0;
+    updateTraceInfo();
+    $('downloadSvgBtn').disabled = keptContours().length === 0;
     await runToolpath();
   } catch (err) {
     console.error(err);
@@ -439,8 +539,19 @@ async function runToolpath() {
     drawPreview();
     return;
   }
+  const kept = keptContours();
+  if (kept.length === 0) {
+    state.toolpath = null;
+    $('toolpathInfo').classList.remove('hidden');
+    $('toolpathInfo').textContent = 'No contours kept — click contours in the Trace tab to enable.';
+    drawPreview();
+    return;
+  }
   try {
-    const result = await callWorker('generateToolpath', { toolDiameterMm: dia });
+    const result = await callWorker('generateToolpath', {
+      toolDiameterMm: dia,
+      contours: kept.map(c => ({ points: c.points })),
+    });
     state.toolpath = result;
     $('toolpathInfo').classList.remove('hidden');
     const skipped = result.inputCount - result.outputCount;
@@ -464,7 +575,7 @@ function buildSvg() {
   if (!state.trace) return null;
   const w = state.trace.widthMm.toFixed(2);
   const h = state.trace.heightMm.toFixed(2);
-  const paths = state.trace.contours.map(c => {
+  const paths = keptContours().map(c => {
     if (c.points.length < 2) return '';
     const d = c.points
       .map((p, i) => `${i === 0 ? 'M' : 'L'} ${p[0].toFixed(3)} ${p[1].toFixed(3)}`)
@@ -708,6 +819,7 @@ async function boot() {
   wireTraceControls();
   $('runBtn').addEventListener('click', run);
   $('downloadBtn').addEventListener('click', downloadResult);
+  $('traceCanvas').addEventListener('click', handleTraceClick);
 
   try {
     state.configs = await loadFrameConfigs();

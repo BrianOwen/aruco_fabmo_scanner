@@ -270,6 +270,10 @@ body {
   object-fit: contain;
 }
 
+#traceCanvas {
+  cursor: pointer;
+}
+
 #statusBar {
   position: absolute;
   left: 0;
