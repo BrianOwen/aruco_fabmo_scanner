@@ -497,9 +497,7 @@ async function run() {
     const wMm = cfg.width - 2 * inner;
     const hMm = cfg.height - 2 * inner;
     $('runInfo').classList.remove('hidden');
-    const refineNote = $('refineCorners').checked
-      ? (result.refineApplied ? 'on' : 'skipped (cornerSubPix unavailable)')
-      : 'off';
+    const refineNote = $('refineCorners').checked ? 'on' : 'off';
     $('runInfo').textContent =
       `Frame:  ${result.frameName}\n` +
       `DPI:    ${result.dpi}\n` +

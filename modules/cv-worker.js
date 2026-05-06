@@ -154,12 +154,99 @@ function refineCorners(grayMat, H, frameCfg) {
   const winX = Math.max(3, Math.round(sumX / xyAll.length));
   const winY = Math.max(3, Math.round(sumY / xyAll.length));
 
-  const uvMat = pointsToMat(uvApprox);
-  const criteria = new cv.TermCriteria(cv.TERM_CRITERIA_COUNT | cv.TERM_CRITERIA_EPS, 40, 0.001);
-  cv.cornerSubPix(grayMat, uvMat, new cv.Size(winX, winY), new cv.Size(-1, -1), criteria);
-  const uvRefined = matToPoints(uvMat);
-  uvMat.delete();
+  const uvRefined = cornerSubPixJS(grayMat, uvApprox, winX, winY, 40, 0.001);
   return { xy: xyAll, uv: uvRefined };
+}
+
+// Pure-JS port of OpenCV's cornerSubPix. techstark/opencv-js@4.10 doesn't
+// expose it, and ArUco-only homography leaves ~0.5 mm residual error vs
+// ~0.1 mm refined (worse on steep-angle photos).
+//
+// Algorithm: at each refinement point, iteratively solve for the offset δ
+// such that Σ G(q)·(q − δ) = 0 over a Gaussian-weighted window — i.e., the
+// point where local image gradients are orthogonal to (q − δ). Each
+// iteration: bilinearly sample gray pixels, accumulate gx², gx·gy, gy² and
+// the gradient-weighted offsets, solve the 2×2 system for δ, step. Stop on
+// small δ or max iters. Discard refinements that drift more than half-window
+// from the seed (the standard "this point ran off into another feature"
+// safeguard).
+function cornerSubPixJS(grayMat, points, winX, winY, maxIters, epsilon) {
+  const cols = grayMat.cols;
+  const rows = grayMat.rows;
+  const data = grayMat.data; // CV_8UC1 → Uint8Array, length = rows*cols
+  const winW = 2 * winX + 1;
+  const winH = 2 * winY + 1;
+
+  // Gaussian mask: exp(−((jx/winX)² + (iy/winY)²)). Matches OpenCV's
+  // unnormalized form — any constant scaling cancels in the linear solve.
+  const mask = new Float64Array(winW * winH);
+  for (let iy = 0; iy < winH; iy++) {
+    const ny = (iy - winY) / winY;
+    const vy = Math.exp(-ny * ny);
+    for (let jx = 0; jx < winW; jx++) {
+      const nx = (jx - winX) / winX;
+      mask[iy * winW + jx] = vy * Math.exp(-nx * nx);
+    }
+  }
+
+  function sample(x, y) {
+    if (x < 0) x = 0; else if (x > cols - 1) x = cols - 1;
+    if (y < 0) y = 0; else if (y > rows - 1) y = rows - 1;
+    const ix = Math.floor(x);
+    const iy = Math.floor(y);
+    const fx = x - ix;
+    const fy = y - iy;
+    const ix1 = ix + 1 < cols ? ix + 1 : ix;
+    const iy1 = iy + 1 < rows ? iy + 1 : iy;
+    const p00 = data[iy * cols + ix];
+    const p10 = data[iy * cols + ix1];
+    const p01 = data[iy1 * cols + ix];
+    const p11 = data[iy1 * cols + ix1];
+    return (1 - fx) * (1 - fy) * p00 + fx * (1 - fy) * p10
+         + (1 - fx) * fy * p01 + fx * fy * p11;
+  }
+
+  const epsSq = epsilon * epsilon;
+  const out = new Array(points.length);
+  for (let p = 0; p < points.length; p++) {
+    const seedX = points[p][0], seedY = points[p][1];
+    let cx = seedX, cy = seedY;
+    for (let iter = 0; iter < maxIters; iter++) {
+      let a = 0, bSym = 0, c = 0, bb1 = 0, bb2 = 0;
+      for (let iy = -winY; iy <= winY; iy++) {
+        const rowBase = (iy + winY) * winW;
+        for (let jx = -winX; jx <= winX; jx++) {
+          const m = mask[rowBase + (jx + winX)];
+          const gx = sample(cx + jx + 1, cy + iy)
+                   - sample(cx + jx - 1, cy + iy);
+          const gy = sample(cx + jx, cy + iy + 1)
+                   - sample(cx + jx, cy + iy - 1);
+          const gxx = gx * gx * m;
+          const gxy = gx * gy * m;
+          const gyy = gy * gy * m;
+          a += gxx; bSym += gxy; c += gyy;
+          bb1 += gxx * jx + gxy * iy;
+          bb2 += gxy * jx + gyy * iy;
+        }
+      }
+      const det = a * c - bSym * bSym;
+      if (Math.abs(det) < 1e-12) break;
+      const inv = 1 / det;
+      const dx = (c * bb1 - bSym * bb2) * inv;
+      const dy = (a * bb2 - bSym * bb1) * inv;
+      cx += dx; cy += dy;
+      if (cx < 0 || cy < 0 || cx >= cols || cy >= rows) {
+        cx = seedX; cy = seedY;
+        break;
+      }
+      if (dx * dx + dy * dy < epsSq) break;
+    }
+    if (Math.abs(cx - seedX) > winX || Math.abs(cy - seedY) > winY) {
+      cx = seedX; cy = seedY;
+    }
+    out[p] = [cx, cy];
+  }
+  return out;
 }
 
 function buildRemap(H, frameCfg, dotsPerMmOut) {
@@ -252,27 +339,20 @@ function rectify(srcMat, configs, options) {
     const dotsPerMmOut = dpi / 25.4;
 
     let xy_c = null, uv_c = null;
-    let refineApplied = false;
     if (refine) {
-      if (typeof cv.cornerSubPix !== 'function') {
-        // techstark/opencv-js@4.10 doesn't expose cornerSubPix. Fall back to
-        // ArUco-only homography. Caller is informed via refineApplied=false.
+      const refined = refineCorners(gray, H, frameCfg);
+      xy_c = refined.xy;
+      uv_c = refined.uv;
+      const xyCMat = pointsToMat(xy_c);
+      const uvCMat = pointsToMat(uv_c);
+      const HFine = cv.findHomography(xyCMat, uvCMat, 0);
+      xyCMat.delete();
+      uvCMat.delete();
+      if (!HFine.empty()) {
+        H.delete();
+        projFine = HFine;
       } else {
-        const refined = refineCorners(gray, H, frameCfg);
-        xy_c = refined.xy;
-        uv_c = refined.uv;
-        const xyCMat = pointsToMat(xy_c);
-        const uvCMat = pointsToMat(uv_c);
-        const HFine = cv.findHomography(xyCMat, uvCMat, 0);
-        xyCMat.delete();
-        uvCMat.delete();
-        if (!HFine.empty()) {
-          H.delete();
-          projFine = HFine;
-          refineApplied = true;
-        } else {
-          HFine.delete();
-        }
+        HFine.delete();
       }
     }
 
@@ -287,7 +367,6 @@ function rectify(srcMat, configs, options) {
       mat: out,
       dpi,
       frameName,
-      refineApplied,
       detection: { arucoUV: uv_a, cornerUV: uv_c },
     };
   } finally {
@@ -353,7 +432,6 @@ async function handleRectify({ imageBitmap, configs, options }) {
       imageData,
       dpi: result.dpi,
       frameName: result.frameName,
-      refineApplied: result.refineApplied,
       detection: result.detection,
     };
   } finally {

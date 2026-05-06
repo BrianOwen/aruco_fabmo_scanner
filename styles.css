@@ -47,6 +47,28 @@ body {
   opacity: 0.7;
 }
 
+.sb-credit {
+  margin: 10px 0 0 0;
+  font-size: 13px;
+  line-height: 1.45;
+  font-weight: 500;
+  opacity: 1;
+}
+
+.sb-credit-name {
+  font-weight: 700;
+}
+
+.sb-credit a {
+  color: var(--accent-color, #4a90e2);
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.sb-credit a:hover {
+  text-decoration: underline;
+}
+
 .control-section {
   padding: 12px 16px;
   border-bottom: 1px solid var(--border-color, #333);
@@ -185,6 +207,19 @@ body {
   border-radius: 4px;
   cursor: pointer;
   font-weight: 500;
+  text-align: center;
+  text-decoration: none;
+}
+
+a.sb-btn-secondary {
+  display: inline-block;
+}
+
+.sb-templates-label {
+  margin-top: 12px;
+  margin-bottom: 4px;
+  font-weight: 600;
+  opacity: 0.95;
 }
 
 .sb-btn-action:not(:disabled) {
