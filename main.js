@@ -9,7 +9,7 @@ import {
   loadImageFromFile, loadImageFromUrl,
   listCameras, startCamera, stopCamera, captureVideoFrame,
 } from './modules/source.js';
-import { generateContourPocket } from './modules/pocketing/pocket-gen.js';
+import { generateRasterProfilePocket } from './modules/pocketing/raster-profile.js';
 import { movesToSbp, movesToGcode } from './modules/pocketing/toolpaths.js';
 
 const EXAMPLE_URL = './vendor/aruco-frame/example/raspi.jpg';
@@ -375,19 +375,19 @@ function drawPreview() {
 
   // Contour layer (kept only — rejected contours don't render in Preview
   // since the SVG export and toolpath only see kept contours too).
-  // When a toolpath has been generated, the machinable boundary (post
-  // tool-radius open morphology) is what actually got pocketed; draw the
-  // original contour faintly underneath so the user sees what got filtered.
+  // When a toolpath has been generated, the tool-centerline polygon is
+  // what the bit actually traverses; draw the original contour faintly
+  // underneath so the user sees the wall it cuts to.
   const baseLineW = Math.max(2, canvas.width / 1000);
-  const machinable = state.toolpath?.machinableRegions ?? null;
+  const centerlines = state.toolpath?.centerlineRegions ?? null;
 
   ctx.lineJoin = 'round';
   ctx.lineCap = 'round';
 
   // Pass 1: original kept contours
-  ctx.strokeStyle = machinable ? 'rgba(0, 0, 0, 0.25)' : 'black';
-  ctx.lineWidth = machinable ? Math.max(1, baseLineW * 0.6) : baseLineW;
-  ctx.setLineDash(machinable ? [Math.max(4, canvas.width / 400), Math.max(3, canvas.width / 600)] : []);
+  ctx.strokeStyle = centerlines ? 'rgba(0, 0, 0, 0.25)' : 'black';
+  ctx.lineWidth = centerlines ? Math.max(1, baseLineW * 0.6) : baseLineW;
+  ctx.setLineDash(centerlines ? [Math.max(4, canvas.width / 400), Math.max(3, canvas.width / 600)] : []);
   for (const c of keptContours()) {
     if (c.points.length < 2) continue;
     ctx.beginPath();
@@ -401,11 +401,12 @@ function drawPreview() {
   }
   ctx.setLineDash([]);
 
-  // Pass 2: machinable regions (only when a toolpath has been generated)
-  if (machinable) {
+  // Pass 2: tool-centerline polygons (only when a toolpath has been generated).
+  // This is the polygon the bit's tip travels — the profile-finish path.
+  if (centerlines) {
     ctx.strokeStyle = 'black';
     ctx.lineWidth = baseLineW;
-    for (const region of machinable) {
+    for (const region of centerlines) {
       if (region.length < 2) continue;
       ctx.beginPath();
       for (let i = 0; i < region.length; i++) {
@@ -600,16 +601,15 @@ function invalidateToolpath() {
 // the cracks/notches the bit physically can't reach. Returns an array of
 // polygons (in mm, [[x,y]…] form), possibly empty (whole boundary too
 // narrow) or split into multiple regions.
-function machinableContour(points, toolRadiusMm) {
+// Inward clipper offset by tool radius. Result is the tool-centerline path —
+// the tool tip travels along this polygon, and raster fill stays inside it.
+// Returns an array of polygons (in mm, [[x,y]…] form), possibly empty
+// (whole feature too narrow) or split into multiple disjoint regions.
+function pocketCenterline(points, toolRadiusMm) {
   if (typeof ClipperLib === 'undefined' || toolRadiusMm <= 0) return [points];
 
   const SCALE = 1000; // mm × 1000 → integer micrometers
   const r = toolRadiusMm * SCALE;
-  // Arc tolerance set deliberately coarse (0.25 mm). pocket-gen's
-  // splitToSimple is exponential in crossing count, and offset arcs
-  // approximated with many short segments are the leading source of
-  // crossings. 0.25 mm is well below typical CNC accuracy expectations
-  // for foam pockets but cuts the polygon vertex count drastically.
   const arcTol = 0.25 * SCALE;
 
   const inputPath = points.map(p => ({
@@ -617,25 +617,16 @@ function machinableContour(points, toolRadiusMm) {
     Y: Math.round(p[1] * SCALE),
   }));
 
-  const co1 = new ClipperLib.ClipperOffset(2.0, arcTol);
-  co1.AddPaths([inputPath], ClipperLib.JoinType.jtRound, ClipperLib.EndType.etClosedPolygon);
+  const co = new ClipperLib.ClipperOffset(2.0, arcTol);
+  co.AddPaths([inputPath], ClipperLib.JoinType.jtRound, ClipperLib.EndType.etClosedPolygon);
   const inset = new ClipperLib.Paths();
-  co1.Execute(inset, -r);
+  co.Execute(inset, -r);
   if (!inset || inset.length === 0) return [];
 
-  const co2 = new ClipperLib.ClipperOffset(2.0, arcTol);
-  co2.AddPaths(inset, ClipperLib.JoinType.jtRound, ClipperLib.EndType.etClosedPolygon);
-  const outset = new ClipperLib.Paths();
-  co2.Execute(outset, r);
-  if (!outset || outset.length === 0) return [];
-
-  // Drop near-collinear and near-coincident vertices. Tolerance proportional
-  // to tool radius — features below 1% of tool radius are noise the bit
-  // can't resolve anyway. Keeps pocket-gen well-behaved on complex inputs.
-  const cleanTol = Math.max(50, 0.01 * r); // ≥ 0.05 mm in scaled units
-  let cleaned = outset;
+  const cleanTol = Math.max(50, 0.01 * r);
+  let cleaned = inset;
   if (ClipperLib.Clipper && ClipperLib.Clipper.CleanPolygons) {
-    cleaned = ClipperLib.Clipper.CleanPolygons(outset, cleanTol) || outset;
+    cleaned = ClipperLib.Clipper.CleanPolygons(inset, cleanTol) || inset;
   }
 
   return cleaned
@@ -718,21 +709,21 @@ async function runToolpath() {
     };
     const moves = [];
     const offsetContours = [];
-    const machinableRegions = []; // for preview: post-morphology boundaries
+    const centerlineRegions = []; // for preview: tool-centerline polygons
     let droppedCount = 0;
     let pocketIdx = 0;
     let originalVertexCount = 0;
-    let machinableVertexCount = 0;
+    let centerlineVertexCount = 0;
 
     for (let i = 0; i < kept.length; i++) {
       const c = kept[i];
       originalVertexCount += c.points.length;
 
-      log.push(`Contour ${i + 1}: morphology on ${c.points.length} verts…`);
+      log.push(`Contour ${i + 1}: centerline offset on ${c.points.length} verts…`);
       $('toolpathInfo').textContent = log.join('\n');
       await repaint();
 
-      const regions = machinableContour(c.points, p.dia / 2);
+      const regions = pocketCenterline(c.points, p.dia / 2);
       if (regions.length === 0) {
         log[log.length - 1] = `Contour ${i + 1}: ${c.points.length} verts → DROPPED (narrower than tool)`;
         $('toolpathInfo').textContent = log.join('\n');
@@ -742,23 +733,22 @@ async function runToolpath() {
         continue;
       }
       const totalRegionVerts = regions.reduce((s, r) => s + r.length, 0);
-      for (const region of regions) machinableVertexCount += region.length;
+      for (const region of regions) centerlineVertexCount += region.length;
       log[log.length - 1] = `Contour ${i + 1}: ${c.points.length} → ${totalRegionVerts} verts (${regions.length} region${regions.length > 1 ? 's' : ''}). Pocketing…`;
       $('toolpathInfo').textContent = log.join('\n');
       await repaint();
       for (let r = 0; r < regions.length; r++) {
         pocketIdx++;
         const region = regions[r];
-        machinableRegions.push(region);
+        centerlineRegions.push(region);
         const boundary = region.map(pt => ({ x: pt[0], y: pt[1] }));
-        const edgeTypes = new Array(boundary.length).fill('wall');
         const label = regions.length > 1
           ? `Pocket ${pocketIdx} (contour ${i + 1}, region ${r + 1}/${regions.length})`
           : `Pocket ${pocketIdx} (contour ${i + 1})`;
         moves.push({ type: 'comment', text: label });
         const t0 = performance.now();
-        const result = generateContourPocket(
-          boundary, edgeTypes, tool, p.totalDepth, p.depthPerPass, p.stepoverPct, p.safeZ,
+        const result = generateRasterProfilePocket(
+          boundary, tool, p.totalDepth, p.depthPerPass, p.stepoverPct, p.safeZ,
         );
         const ms = (performance.now() - t0).toFixed(0);
         // Loop, not spread — `arr.push(...big)` blows the stack when the
@@ -776,12 +766,12 @@ async function runToolpath() {
     const estMin = p.feedRate > 0 ? feedLen / p.feedRate : 0;
     const passes = Math.ceil(p.totalDepth / p.depthPerPass);
 
-    state.toolpath = { moves, offsetContours, machinableRegions, params: p };
+    state.toolpath = { moves, offsetContours, centerlineRegions, params: p };
 
     $('toolpathInfo').classList.remove('hidden');
     let info =
       `Pockets:    ${pocketIdx} (from ${kept.length} contour${kept.length > 1 ? 's' : ''})\n` +
-      `Vertices:   ${originalVertexCount} → ${machinableVertexCount} (after tool-radius filter)\n` +
+      `Vertices:   ${originalVertexCount} → ${centerlineVertexCount} (centerline)\n` +
       `Tool ⌀:    ${p.dia} mm\n` +
       `Depth:     ${p.totalDepth} mm in ${passes} pass${passes > 1 ? 'es' : ''}\n` +
       `Stepover:  ${p.stepoverPct}% (${(p.dia * p.stepoverPct / 100).toFixed(2)} mm)\n` +

@@ -654,9 +654,48 @@ function applyRectilinearCarve(poly, carve) {
   return result;
 }
 
+// Sweep 0..90° (rectangle has 90° symmetry) and return the rotation angle
+// whose axis-aligned bbox of `pts` has the smallest area. Sub-millisecond
+// for typical silhouettes — purely a coarse-grid scan.
+function findMinAreaBboxAngle(pts) {
+  let bestTheta = 0;
+  let bestArea = Infinity;
+  for (let deg = 0; deg < 90; deg += 1) {
+    const theta = (deg * Math.PI) / 180;
+    const c = Math.cos(theta), s = Math.sin(theta);
+    let xmin = Infinity, xmax = -Infinity, ymin = Infinity, ymax = -Infinity;
+    for (const [x, y] of pts) {
+      const xr = x * c - y * s;
+      const yr = x * s + y * c;
+      if (xr < xmin) xmin = xr;
+      if (xr > xmax) xmax = xr;
+      if (yr < ymin) ymin = yr;
+      if (yr > ymax) ymax = yr;
+    }
+    const area = (xmax - xmin) * (ymax - ymin);
+    if (area < bestArea) {
+      bestArea = area;
+      bestTheta = theta;
+    }
+  }
+  return bestTheta;
+}
+
+function rotatePts(pts, theta) {
+  const c = Math.cos(theta), s = Math.sin(theta);
+  return pts.map(([x, y]) => [x * c - y * s, x * s + y * c]);
+}
+
 function rectilinearOutline(silhouette, minSegmentMm) {
+  // Pre-rotate so the rectilinear edges follow the silhouette's natural axis
+  // rather than the image frame. Min-area bbox is the standard metric and
+  // correlates strongly with low vertex count after refinement: a snugger
+  // starting bbox means less material to carve out.
+  const theta = findMinAreaBboxAngle(silhouette);
+  const rotated = rotatePts(silhouette, theta);
+
   let xmin = Infinity, xmax = -Infinity, ymin = Infinity, ymax = -Infinity;
-  for (const [x, y] of silhouette) {
+  for (const [x, y] of rotated) {
     if (x < xmin) xmin = x;
     if (x > xmax) xmax = x;
     if (y < ymin) ymin = y;
@@ -685,7 +724,7 @@ function rectilinearOutline(silhouette, minSegmentMm) {
     for (let i = 0; i < poly.length; i++) {
       const a = poly[i];
       const b = poly[(i + 1) % poly.length];
-      const c = computeBestCarveForEdge(a, b, silhouette, minSegmentMm, sampleStep, safetyMm);
+      const c = computeBestCarveForEdge(a, b, rotated, minSegmentMm, sampleStep, safetyMm);
       if (!c) continue;
       const area = c.width * c.depth;
       if (area > bestArea) {
@@ -697,8 +736,114 @@ function rectilinearOutline(silhouette, minSegmentMm) {
     poly = applyRectilinearCarve(poly, bestCarve);
   }
 
-  return { poly, iters };
+  poly = refineRectilinearTrace(poly, rotated, safetyMm);
+
+  return { poly: rotatePts(poly, -theta), iters };
 }
+
+// Greedy chamfering. Walks the rectilinear trace and, at each kept vertex,
+// jumps to the farthest forward vertex whose connecting segment stays at
+// least `safetyMm` clear of the silhouette AND keeps the silhouette on the
+// interior side of the new chord. The interior-side check is what makes
+// this topology-preserving — without it, a long chord can sweep around
+// the silhouette and exclude it from the polygon entirely.
+function refineRectilinearTrace(trace, silhouette, safetyMm) {
+  const N = trace.length;
+  if (N < 4) return trace;
+
+  // Polygon orientation: interior is on the side where
+  //   (V_j - V_i) × (S - V_i)
+  // has the same sign as the polygon's signed area. signedAreaSign returns
+  // +1 for math-CCW (positive signed area) or -1 for math-CW.
+  const interiorSign = signedAreaSign(trace);
+  if (interiorSign === 0) return trace; // degenerate
+
+  const keep = new Array(N).fill(true);
+  let i = 0;
+  let totalSteps = 0;
+
+  while (totalSteps < N) {
+    let bestStep = 1;
+    const maxStep = Math.min(N - 1, N - totalSteps);
+    for (let step = 2; step <= maxStep; step++) {
+      const j = (i + step) % N;
+      if (isShortcutSafe(trace[i], trace[j], silhouette, safetyMm, interiorSign)) {
+        bestStep = step;
+      }
+    }
+    for (let s = 1; s < bestStep; s++) keep[(i + s) % N] = false;
+    totalSteps += bestStep;
+    i = (i + bestStep) % N;
+  }
+
+  const refined = trace.filter((_, idx) => keep[idx]);
+  return refined.length >= 3 ? refined : trace;
+}
+
+function isShortcutSafe(p1, p2, silh, safetyMm, interiorSign) {
+  const N = silh.length;
+  const dx = p2[0] - p1[0], dy = p2[1] - p1[1];
+  if (dx * dx + dy * dy < 1e-12) return false;
+
+  // 1. Containment: silhouette must stay on the interior side of the chord.
+  // (Without this, a long chord can wrap around the silhouette in empty
+  //  space — silhouette ends up outside the new polygon entirely.)
+  for (let i = 0; i < N; i++) {
+    const sx = silh[i][0], sy = silh[i][1];
+    const cross = dx * (sy - p1[1]) - dy * (sx - p1[0]);
+    if (cross * interiorSign < 0) return false;
+  }
+  // 2. No proper crossing with silhouette edges.
+  for (let i = 0; i < N; i++) {
+    const a = silh[i], b = silh[(i + 1) % N];
+    if (segSegProperCross(p1, p2, a, b)) return false;
+  }
+  // 3. Safety buffer: chord must clear every silhouette edge by ≥ safetyMm.
+  const safety2 = safetyMm * safetyMm;
+  for (let i = 0; i < N; i++) {
+    const a = silh[i], b = silh[(i + 1) % N];
+    if (segSegDist2(p1, p2, a, b) < safety2) return false;
+  }
+  return true;
+}
+
+function segSegProperCross(p1, p2, p3, p4) {
+  const d1 = (p4[0] - p3[0]) * (p1[1] - p3[1]) - (p4[1] - p3[1]) * (p1[0] - p3[0]);
+  const d2 = (p4[0] - p3[0]) * (p2[1] - p3[1]) - (p4[1] - p3[1]) * (p2[0] - p3[0]);
+  const d3 = (p2[0] - p1[0]) * (p3[1] - p1[1]) - (p2[1] - p1[1]) * (p3[0] - p1[0]);
+  const d4 = (p2[0] - p1[0]) * (p4[1] - p1[1]) - (p2[1] - p1[1]) * (p4[0] - p1[0]);
+  return ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) &&
+         ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0));
+}
+
+// Squared distance from point (px,py) to segment (ax,ay)–(bx,by).
+function pointSegDist2(px, py, ax, ay, bx, by) {
+  const dx = bx - ax, dy = by - ay;
+  const len2 = dx * dx + dy * dy;
+  if (len2 < 1e-12) {
+    const ex = px - ax, ey = py - ay;
+    return ex * ex + ey * ey;
+  }
+  let t = ((px - ax) * dx + (py - ay) * dy) / len2;
+  if (t < 0) t = 0; else if (t > 1) t = 1;
+  const fx = ax + t * dx - px;
+  const fy = ay + t * dy - py;
+  return fx * fx + fy * fy;
+}
+
+// Squared min distance between segments p1-p2 and p3-p4. Returns 0 if they
+// cross properly; otherwise the min of the four endpoint-to-other-segment
+// distances.
+function segSegDist2(p1, p2, p3, p4) {
+  if (segSegProperCross(p1, p2, p3, p4)) return 0;
+  return Math.min(
+    pointSegDist2(p1[0], p1[1], p3[0], p3[1], p4[0], p4[1]),
+    pointSegDist2(p2[0], p2[1], p3[0], p3[1], p4[0], p4[1]),
+    pointSegDist2(p3[0], p3[1], p1[0], p1[1], p2[0], p2[1]),
+    pointSegDist2(p4[0], p4[1], p1[0], p1[1], p2[0], p2[1]),
+  );
+}
+
 
 // --- Geometry helpers ---------------------------------------------------
 
