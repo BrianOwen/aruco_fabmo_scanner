@@ -69,6 +69,9 @@
        stalls the main thread for several seconds on slower devices and can
        leave the page unresponsive (even to reload) during WASM compilation. -->
   <script defer src="/shared/fabmo-bridge.js" onerror="this.dataset.failed='1'"></script>
+  <!-- clipper-lib for polygon offsetting on the main thread (tool-radius
+       boundary filtering before pocket generation). ~70 KB pure JS. -->
+  <script defer src="https://cdn.jsdelivr.net/npm/clipper-lib@6.4.2/clipper.js"></script>
 </head>
 <body>
 
@@ -80,7 +83,7 @@
       <div class="sb-brand">
         <a href="/"><img src="../ui_testbed/SBLogo Crop.png" alt="ShopBot Labs" class="sidebar-logo sb-brand-logo"></a>
         <span class="sb-brand-name">ArUco Scanner</span>
-        <span class="app-version">v0.22</span>
+        <span class="app-version">v0.23</span>
       </div>
     </div>
 

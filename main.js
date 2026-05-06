@@ -375,10 +375,19 @@ function drawPreview() {
 
   // Contour layer (kept only — rejected contours don't render in Preview
   // since the SVG export and toolpath only see kept contours too).
-  ctx.strokeStyle = 'black';
-  ctx.lineWidth = Math.max(2, canvas.width / 1000);
+  // When a toolpath has been generated, the machinable boundary (post
+  // tool-radius open morphology) is what actually got pocketed; draw the
+  // original contour faintly underneath so the user sees what got filtered.
+  const baseLineW = Math.max(2, canvas.width / 1000);
+  const machinable = state.toolpath?.machinableRegions ?? null;
+
   ctx.lineJoin = 'round';
   ctx.lineCap = 'round';
+
+  // Pass 1: original kept contours
+  ctx.strokeStyle = machinable ? 'rgba(0, 0, 0, 0.25)' : 'black';
+  ctx.lineWidth = machinable ? Math.max(1, baseLineW * 0.6) : baseLineW;
+  ctx.setLineDash(machinable ? [Math.max(4, canvas.width / 400), Math.max(3, canvas.width / 600)] : []);
   for (const c of keptContours()) {
     if (c.points.length < 2) continue;
     ctx.beginPath();
@@ -389,6 +398,24 @@ function drawPreview() {
     }
     ctx.closePath();
     ctx.stroke();
+  }
+  ctx.setLineDash([]);
+
+  // Pass 2: machinable regions (only when a toolpath has been generated)
+  if (machinable) {
+    ctx.strokeStyle = 'black';
+    ctx.lineWidth = baseLineW;
+    for (const region of machinable) {
+      if (region.length < 2) continue;
+      ctx.beginPath();
+      for (let i = 0; i < region.length; i++) {
+        const px = region[i][0] * pxPerMm;
+        const py = region[i][1] * pxPerMm;
+        if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+      }
+      ctx.closePath();
+      ctx.stroke();
+    }
   }
 
   // Toolpath layer: walk the moves array. Feeds (linear cuts) drawn in
@@ -568,6 +595,38 @@ function invalidateToolpath() {
   if (state.trace) drawPreview();
 }
 
+// Tool-radius boundary filter: morphological opening (inset by r, then
+// outset by r). Removes features narrower than the tool diameter — exactly
+// the cracks/notches the bit physically can't reach. Returns an array of
+// polygons (in mm, [[x,y]…] form), possibly empty (whole boundary too
+// narrow) or split into multiple regions.
+function machinableContour(points, toolRadiusMm) {
+  if (typeof ClipperLib === 'undefined' || toolRadiusMm <= 0) return [points];
+
+  const SCALE = 1000; // mm × 1000 → integer micrometers
+  const r = toolRadiusMm * SCALE;
+  const arcTol = 0.05 * SCALE;
+
+  const inputPath = points.map(p => ({
+    X: Math.round(p[0] * SCALE),
+    Y: Math.round(p[1] * SCALE),
+  }));
+
+  const co1 = new ClipperLib.ClipperOffset(2.0, arcTol);
+  co1.AddPaths([inputPath], ClipperLib.JoinType.jtRound, ClipperLib.EndType.etClosedPolygon);
+  const inset = new ClipperLib.Paths();
+  co1.Execute(inset, -r);
+  if (!inset || inset.length === 0) return [];
+
+  const co2 = new ClipperLib.ClipperOffset(2.0, arcTol);
+  co2.AddPaths(inset, ClipperLib.JoinType.jtRound, ClipperLib.EndType.etClosedPolygon);
+  const outset = new ClipperLib.Paths();
+  co2.Execute(outset, r);
+  if (!outset || outset.length === 0) return [];
+
+  return outset.map(path => path.map(pt => [pt.X / SCALE, pt.Y / SCALE]));
+}
+
 function readPocketParams() {
   return {
     dia: parseFloat($('toolDiameterMm').value) || 0,
@@ -627,18 +686,36 @@ async function runToolpath() {
     };
     const moves = [];
     const offsetContours = [];
+    const machinableRegions = []; // for preview: post-morphology boundaries
+    let droppedCount = 0;
+    let pocketIdx = 0;
+
     for (let i = 0; i < kept.length; i++) {
       const c = kept[i];
-      const boundary = c.points.map(pt => ({ x: pt[0], y: pt[1] }));
-      const edgeTypes = new Array(boundary.length).fill('wall');
-      moves.push({ type: 'comment', text: `Pocket ${i + 1} — ${Math.round(c.areaMm2)} mm²` });
-      const result = generateContourPocket(
-        boundary, edgeTypes, tool, p.totalDepth, p.depthPerPass, p.stepoverPct, p.safeZ,
-      );
-      // Loop, not spread — `arr.push(...big)` blows the stack when the
-      // pocket has tens of thousands of moves (engine arg limit).
-      for (const m of result.moves) moves.push(m);
-      for (const c2 of result.contours) offsetContours.push(c2);
+      const regions = machinableContour(c.points, p.dia / 2);
+      if (regions.length === 0) {
+        droppedCount++;
+        moves.push({ type: 'comment', text: `Contour ${i + 1} skipped — narrower than tool everywhere` });
+        continue;
+      }
+      for (let r = 0; r < regions.length; r++) {
+        pocketIdx++;
+        const region = regions[r];
+        machinableRegions.push(region);
+        const boundary = region.map(pt => ({ x: pt[0], y: pt[1] }));
+        const edgeTypes = new Array(boundary.length).fill('wall');
+        const label = regions.length > 1
+          ? `Pocket ${pocketIdx} (contour ${i + 1}, region ${r + 1}/${regions.length})`
+          : `Pocket ${pocketIdx} (contour ${i + 1})`;
+        moves.push({ type: 'comment', text: label });
+        const result = generateContourPocket(
+          boundary, edgeTypes, tool, p.totalDepth, p.depthPerPass, p.stepoverPct, p.safeZ,
+        );
+        // Loop, not spread — `arr.push(...big)` blows the stack when the
+        // pocket has tens of thousands of moves (engine arg limit).
+        for (const m of result.moves) moves.push(m);
+        for (const c2 of result.contours) offsetContours.push(c2);
+      }
     }
     moves.push({ type: 'rapid', z: p.safeZ });
 
@@ -646,16 +723,20 @@ async function runToolpath() {
     const estMin = p.feedRate > 0 ? feedLen / p.feedRate : 0;
     const passes = Math.ceil(p.totalDepth / p.depthPerPass);
 
-    state.toolpath = { moves, offsetContours, params: p };
+    state.toolpath = { moves, offsetContours, machinableRegions, params: p };
 
     $('toolpathInfo').classList.remove('hidden');
-    $('toolpathInfo').textContent =
-      `Pockets:    ${kept.length}\n` +
+    let info =
+      `Pockets:    ${pocketIdx} (from ${kept.length} contour${kept.length > 1 ? 's' : ''})\n` +
       `Tool ⌀:    ${p.dia} mm\n` +
       `Depth:     ${p.totalDepth} mm in ${passes} pass${passes > 1 ? 'es' : ''}\n` +
       `Stepover:  ${p.stepoverPct}% (${(p.dia * p.stepoverPct / 100).toFixed(2)} mm)\n` +
       `Cut len:   ${(feedLen / 1000).toFixed(2)} m\n` +
       `Est time:  ${estMin.toFixed(1)} min`;
+    if (droppedCount > 0) {
+      info += `\nDropped:    ${droppedCount} contour${droppedCount > 1 ? 's' : ''} (too narrow for tool)`;
+    }
+    $('toolpathInfo').textContent = info;
     $('downloadSbpBtn').disabled = false;
     $('downloadGcodeBtn').disabled = false;
     drawPreview();
