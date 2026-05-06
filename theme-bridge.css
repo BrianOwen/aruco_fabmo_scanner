@@ -9,6 +9,21 @@ body[class*="theme-"] #sidebar {
   color: var(--text-primary);
 }
 
+/* Sidebar credit lives on the themed header (background: --t-bg-header), not
+   on the sidebar body. Mirror sb-brand-name's white-on-dark default and the
+   same light-theme overrides so the credit stays legible everywhere. */
+body[class*="theme-"] .sb-credit,
+body[class*="theme-"] .sb-credit-name {
+  color: rgba(255, 255, 255, 0.9);
+}
+body.theme-shopbot-light .sb-credit,
+body.theme-shopbot-light .sb-credit-name {
+  color: #222;
+}
+body[class*="theme-"] .sb-credit a {
+  color: var(--t-accent, var(--accent-color));
+}
+
 body[class*="theme-"] .sb-section-title {
   color: var(--text-primary);
 }
