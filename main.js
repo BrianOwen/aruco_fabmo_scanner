@@ -119,7 +119,11 @@ async function setSourceFromImageElement(el) {
   $('runBtn').disabled = false;
   const w = el.naturalWidth || el.width;
   const h = el.naturalHeight || el.height;
-  setStatus(`Loaded ${w} × ${h}`);
+  let msg = `Loaded ${w} × ${h}`;
+  if (w < 1280) {
+    msg += ` — low res, ArUco may fail (≥1280 px wide recommended).`;
+  }
+  setStatus(msg);
 }
 
 function drawToCanvas(canvas, source) {

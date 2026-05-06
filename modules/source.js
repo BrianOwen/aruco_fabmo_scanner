@@ -30,13 +30,18 @@ export async function listCameras() {
 }
 
 export async function startCamera(videoEl, deviceId = null) {
-  const constraints = {
-    audio: false,
-    video: deviceId
-      ? { deviceId: { exact: deviceId } }
-      : { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } },
+  // Always request a high-res stream — without explicit constraints the
+  // browser tends to pick 640×480 and ArUco markers can't decode.
+  const video = {
+    width: { ideal: 1920 },
+    height: { ideal: 1080 },
   };
-  const stream = await navigator.mediaDevices.getUserMedia(constraints);
+  if (deviceId) {
+    video.deviceId = { exact: deviceId };
+  } else {
+    video.facingMode = { ideal: 'environment' };
+  }
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: false, video });
   videoEl.srcObject = stream;
   await videoEl.play();
   return stream;
