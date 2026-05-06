@@ -59,6 +59,8 @@ function detectArucoMarkers(grayMat) {
     byId.set(id, pts);
   }
 
+  const rejectedCount = rejected.size();
+
   detector.delete();
   dict.delete();
   params.delete();
@@ -66,7 +68,7 @@ function detectArucoMarkers(grayMat) {
   corners.delete();
   ids.delete();
   rejected.delete();
-  return byId;
+  return { byId, rejectedCount };
 }
 
 function identifyFrame(byId, configs, requested) {
@@ -198,11 +200,30 @@ function rectify(srcMat, configs, options) {
   const out = new cv.Mat();
 
   try {
-    const byId = detectArucoMarkers(gray);
-    if (byId.size === 0) throw new Error('No ArUco markers detected.');
+    const detection = detectArucoMarkers(gray);
+    const byId = detection.byId;
+    if (byId.size === 0) {
+      const rj = detection.rejectedCount;
+      const dim = `${srcMat.cols}×${srcMat.rows}`;
+      let msg = `No ArUco markers detected (${dim} image)`;
+      if (rj > 0) {
+        msg += `. Found ${rj} marker-shaped region${rj > 1 ? 's' : ''} but couldn't decode any` +
+               ` — likely the image is mirrored, blurry, or markers are too small (need ≥60 px per side).`;
+      } else {
+        msg += `. No marker-shaped regions found at all — check that all 4 markers are in frame, well-lit, and not glaring.`;
+      }
+      throw new Error(msg);
+    }
 
     const frameName = identifyFrame(byId, configs, requestedFrame);
-    if (!frameName) throw new Error('No matching frame configuration found for detected markers.');
+    if (!frameName) {
+      const found = [...byId.keys()].sort((a, b) => a - b);
+      const wanted = Object.entries(configs)
+        .map(([n, c]) => `${n}=[${c.aruco_id.join(',')}]`).join(' ');
+      throw new Error(
+        `Detected marker IDs [${found.join(',')}] but they don't form a complete frame. Frames need: ${wanted}.`
+      );
+    }
     const frameCfg = configs[frameName];
 
     const xy_a = [], uv_a = [];
