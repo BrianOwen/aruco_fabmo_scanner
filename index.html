@@ -80,7 +80,7 @@
       <div class="sb-brand">
         <a href="/"><img src="../ui_testbed/SBLogo Crop.png" alt="ShopBot Labs" class="sidebar-logo sb-brand-logo"></a>
         <span class="sb-brand-name">ArUco Scanner</span>
-        <span class="app-version">v0.20</span>
+        <span class="app-version">v0.21</span>
       </div>
     </div>
 
@@ -209,18 +209,58 @@
       </div>
     </section>
 
-    <!-- Toolpath Section -->
+    <!-- Pocket Section -->
     <section class="control-section sb-section hidden" id="toolpathSection">
-      <h2 class="sb-section-title">Toolpath</h2>
+      <h2 class="sb-section-title">Pocket</h2>
       <div class="input-grid">
         <label>Tool ⌀:</label>
         <div class="input-with-unit">
-          <input type="number" id="toolDiameterMm" min="0" max="50" step="0.5" value="6.35">
+          <input type="number" id="toolDiameterMm" min="0.5" max="50" step="0.5" value="6.35">
+          <span>mm</span>
+        </div>
+
+        <label>Total depth:</label>
+        <div class="input-with-unit">
+          <input type="number" id="totalDepthMm" min="0" step="0.5" value="6">
+          <span>mm</span>
+        </div>
+
+        <label>Per pass:</label>
+        <div class="input-with-unit">
+          <input type="number" id="depthPerPassMm" min="0.1" step="0.5" value="3">
+          <span>mm</span>
+        </div>
+
+        <label>Stepover:</label>
+        <div class="input-with-unit">
+          <input type="number" id="stepoverPct" min="5" max="95" step="5" value="40">
+          <span>%</span>
+        </div>
+
+        <label>Feed:</label>
+        <div class="input-with-unit">
+          <input type="number" id="feedRate" min="50" step="50" value="1500">
+          <span>mm/min</span>
+        </div>
+
+        <label>Plunge:</label>
+        <div class="input-with-unit">
+          <input type="number" id="plungeRate" min="50" step="50" value="500">
+          <span>mm/min</span>
+        </div>
+
+        <label>Safe Z:</label>
+        <div class="input-with-unit">
+          <input type="number" id="safeZMm" min="0" step="1" value="5">
           <span>mm</span>
         </div>
       </div>
       <div id="toolpathInfo" class="info-block hidden"></div>
-      <p class="sb-hint">Inside-offset profile (cutter centerline). Set to 0 to hide.</p>
+      <div class="button-row">
+        <button id="downloadSbpBtn" class="sb-btn-output" disabled>Download .sbp</button>
+        <button id="downloadGcodeBtn" class="sb-btn-output" disabled>Download .gcode</button>
+      </div>
+      <p class="sb-hint">Contour-parallel pocket clearing (from <code>pocket_strategy</code>).</p>
     </section>
   </div>
 

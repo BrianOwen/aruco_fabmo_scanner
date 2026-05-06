@@ -9,6 +9,8 @@ import {
   loadImageFromFile, loadImageFromUrl,
   listCameras, startCamera, stopCamera, captureVideoFrame,
 } from './modules/source.js';
+import { generateContourPocket } from './modules/pocketing/pocket-gen.js';
+import { movesToSbp, movesToGcode } from './modules/pocketing/toolpaths.js';
 
 const EXAMPLE_URL = './vendor/aruco-frame/example/raspi.jpg';
 const VENDOR_BASE = './vendor/aruco-frame/config';
@@ -387,22 +389,43 @@ function drawPreview() {
     ctx.stroke();
   }
 
-  // Toolpath layer (drawn over contours in red, dashed so it reads as a
-  // motion path rather than additional geometry).
-  if (state.toolpath?.paths?.length) {
-    ctx.strokeStyle = 'rgba(220, 60, 60, 0.95)';
-    ctx.lineWidth = Math.max(1.5, canvas.width / 1500);
-    ctx.setLineDash([Math.max(6, canvas.width / 250), Math.max(4, canvas.width / 350)]);
-    for (const p of state.toolpath.paths) {
-      if (p.points.length < 2) continue;
-      ctx.beginPath();
-      for (let i = 0; i < p.points.length; i++) {
-        const px = p.points[i][0] * pxPerMm;
-        const py = p.points[i][1] * pxPerMm;
-        if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+  // Toolpath layer: walk the moves array. Feeds (linear cuts) drawn in
+  // solid red; rapids drawn in dashed green. Z-only moves and comments
+  // skipped — this is a top-down 2D preview.
+  if (state.toolpath?.moves?.length) {
+    const feedW = Math.max(1, canvas.width / 1500);
+    const rapidW = Math.max(0.7, canvas.width / 2200);
+    const dashLen = Math.max(6, canvas.width / 300);
+
+    let lastX = 0, lastY = 0, lastZ = 0;
+    let firstSet = false;
+
+    for (const m of state.toolpath.moves) {
+      if (m.type === 'comment') continue;
+      const nx = m.x !== undefined ? m.x : lastX;
+      const ny = m.y !== undefined ? m.y : lastY;
+      const nz = m.z !== undefined ? m.z : lastZ;
+      // Skip pure Z moves (no X/Y change) — invisible in 2D preview anyway.
+      if (firstSet && nx === lastX && ny === lastY) {
+        lastZ = nz;
+        continue;
       }
-      ctx.closePath();
-      ctx.stroke();
+      if (firstSet) {
+        ctx.beginPath();
+        ctx.moveTo(lastX * pxPerMm, lastY * pxPerMm);
+        ctx.lineTo(nx * pxPerMm, ny * pxPerMm);
+        if (m.type === 'rapid') {
+          ctx.strokeStyle = 'rgba(0, 180, 80, 0.55)';
+          ctx.lineWidth = rapidW;
+          ctx.setLineDash([dashLen, dashLen * 0.6]);
+        } else {
+          ctx.strokeStyle = 'rgba(220, 60, 60, 0.95)';
+          ctx.lineWidth = feedW;
+          ctx.setLineDash([]);
+        }
+        ctx.stroke();
+      }
+      lastX = nx; lastY = ny; lastZ = nz; firstSet = true;
     }
     ctx.setLineDash([]);
   }
@@ -539,12 +562,42 @@ function scheduleToolpath() {
   toolpathDebounceTimer = setTimeout(runToolpath, 120);
 }
 
+function readPocketParams() {
+  return {
+    dia: parseFloat($('toolDiameterMm').value) || 0,
+    totalDepth: parseFloat($('totalDepthMm').value) || 0,
+    depthPerPass: parseFloat($('depthPerPassMm').value) || 0,
+    stepoverPct: parseFloat($('stepoverPct').value) || 0,
+    feedRate: parseFloat($('feedRate').value) || 0,
+    plungeRate: parseFloat($('plungeRate').value) || 0,
+    safeZ: parseFloat($('safeZMm').value) || 0,
+  };
+}
+
+function totalFeedDistanceMm(moves) {
+  let last = { x: 0, y: 0, z: 0 };
+  let dist = 0;
+  for (const m of moves) {
+    if (m.type === 'comment') continue;
+    const x = m.x !== undefined ? m.x : last.x;
+    const y = m.y !== undefined ? m.y : last.y;
+    const z = m.z !== undefined ? m.z : last.z;
+    if (m.type === 'linear') {
+      dist += Math.hypot(x - last.x, y - last.y, z - last.z);
+    }
+    last = { x, y, z };
+  }
+  return dist;
+}
+
 async function runToolpath() {
   if (!state.trace) return;
-  const dia = parseFloat($('toolDiameterMm').value);
-  if (!dia || dia <= 0) {
+  const p = readPocketParams();
+  if (p.dia <= 0 || p.totalDepth <= 0 || p.depthPerPass <= 0) {
     state.toolpath = null;
     $('toolpathInfo').classList.add('hidden');
+    $('downloadSbpBtn').disabled = true;
+    $('downloadGcodeBtn').disabled = true;
     drawPreview();
     return;
   }
@@ -553,27 +606,58 @@ async function runToolpath() {
     state.toolpath = null;
     $('toolpathInfo').classList.remove('hidden');
     $('toolpathInfo').textContent = 'No contours kept — click contours in the Trace tab to enable.';
+    $('downloadSbpBtn').disabled = true;
+    $('downloadGcodeBtn').disabled = true;
     drawPreview();
     return;
   }
+
   try {
-    const result = await callWorker('generateToolpath', {
-      toolDiameterMm: dia,
-      contours: kept.map(c => ({ points: c.points })),
-    });
-    state.toolpath = result;
+    const tool = {
+      diameter: p.dia,
+      feedRate: p.feedRate,
+      plungeRate: p.plungeRate,
+      safeZ: p.safeZ,
+    };
+    const moves = [];
+    const offsetContours = [];
+    for (let i = 0; i < kept.length; i++) {
+      const c = kept[i];
+      const boundary = c.points.map(pt => ({ x: pt[0], y: pt[1] }));
+      const edgeTypes = new Array(boundary.length).fill('wall');
+      moves.push({ type: 'comment', text: `Pocket ${i + 1} — ${Math.round(c.areaMm2)} mm²` });
+      const result = generateContourPocket(
+        boundary, edgeTypes, tool, p.totalDepth, p.depthPerPass, p.stepoverPct, p.safeZ,
+      );
+      moves.push(...result.moves);
+      offsetContours.push(...result.contours);
+    }
+    moves.push({ type: 'rapid', z: p.safeZ });
+
+    const feedLen = totalFeedDistanceMm(moves);
+    const estMin = p.feedRate > 0 ? feedLen / p.feedRate : 0;
+    const passes = Math.ceil(p.totalDepth / p.depthPerPass);
+
+    state.toolpath = { moves, offsetContours, params: p };
+
     $('toolpathInfo').classList.remove('hidden');
-    const skipped = result.inputCount - result.outputCount;
     $('toolpathInfo').textContent =
-      `Tool ⌀:  ${dia} mm\n` +
-      `Paths:   ${result.outputCount} of ${result.inputCount}` +
-      (skipped > 0 ? `  (${skipped} contour${skipped > 1 ? 's' : ''} too small)` : '');
+      `Pockets:    ${kept.length}\n` +
+      `Tool ⌀:    ${p.dia} mm\n` +
+      `Depth:     ${p.totalDepth} mm in ${passes} pass${passes > 1 ? 'es' : ''}\n` +
+      `Stepover:  ${p.stepoverPct}% (${(p.dia * p.stepoverPct / 100).toFixed(2)} mm)\n` +
+      `Cut len:   ${(feedLen / 1000).toFixed(2)} m\n` +
+      `Est time:  ${estMin.toFixed(1)} min`;
+    $('downloadSbpBtn').disabled = false;
+    $('downloadGcodeBtn').disabled = false;
     drawPreview();
   } catch (err) {
     console.error(err);
     state.toolpath = null;
     $('toolpathInfo').classList.remove('hidden');
-    $('toolpathInfo').textContent = `Toolpath error: ${err.message}`;
+    $('toolpathInfo').textContent = `Pocket error: ${err.message}`;
+    $('downloadSbpBtn').disabled = true;
+    $('downloadGcodeBtn').disabled = true;
     drawPreview();
   }
 }
@@ -605,15 +689,41 @@ ${paths}
 function downloadSvg() {
   const svg = buildSvg();
   if (!svg) return;
-  const blob = new Blob([svg], { type: 'image/svg+xml' });
+  triggerDownload(`aruco_trace_${state.result?.frameName ?? 'scan'}.svg`,
+    new Blob([svg], { type: 'image/svg+xml' }));
+}
+
+function triggerDownload(filename, blob) {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = `aruco_trace_${state.result?.frameName ?? 'scan'}.svg`;
+  a.download = filename;
   document.body.appendChild(a);
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function downloadSbp() {
+  if (!state.toolpath) return;
+  const body = movesToSbp(state.toolpath.moves);
+  // SBP files are typically run on a machine pre-configured for units.
+  // Add a comment header so the user knows this file is mm.
+  const header = `'aruco_fabmo_scanner pocket toolpath\n'units: millimeters\n`;
+  triggerDownload(`aruco_pocket_${state.result?.frameName ?? 'scan'}.sbp`,
+    new Blob([header + body], { type: 'text/plain' }));
+}
+
+function downloadGcode() {
+  if (!state.toolpath) return;
+  const body = movesToGcode(state.toolpath.moves, { feedRate: state.toolpath.params.feedRate });
+  const header =
+    `(aruco_fabmo_scanner pocket toolpath)\n` +
+    `(units: millimeters)\n` +
+    `G21\nG17\nG90\n`;
+  const footer = `M5\nM30\n`;
+  triggerDownload(`aruco_pocket_${state.result?.frameName ?? 'scan'}.gcode`,
+    new Blob([header + body + footer], { type: 'text/plain' }));
 }
 
 // --- PNG export with embedded DPI ---------------------------------------
@@ -815,7 +925,12 @@ function wireTraceControls() {
   }
   $('outlineMode').addEventListener('change', scheduleTrace);
   $('downloadSvgBtn').addEventListener('click', downloadSvg);
-  $('toolDiameterMm').addEventListener('input', scheduleToolpath);
+  $('downloadSbpBtn').addEventListener('click', downloadSbp);
+  $('downloadGcodeBtn').addEventListener('click', downloadGcode);
+  for (const id of ['toolDiameterMm', 'totalDepthMm', 'depthPerPassMm', 'stepoverPct',
+                    'feedRate', 'plungeRate', 'safeZMm']) {
+    $(id).addEventListener('input', scheduleToolpath);
+  }
 }
 
 // --- Boot ---------------------------------------------------------------
