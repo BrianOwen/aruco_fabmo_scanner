@@ -605,7 +605,12 @@ function machinableContour(points, toolRadiusMm) {
 
   const SCALE = 1000; // mm × 1000 → integer micrometers
   const r = toolRadiusMm * SCALE;
-  const arcTol = 0.05 * SCALE;
+  // Arc tolerance set deliberately coarse (0.25 mm). pocket-gen's
+  // splitToSimple is exponential in crossing count, and offset arcs
+  // approximated with many short segments are the leading source of
+  // crossings. 0.25 mm is well below typical CNC accuracy expectations
+  // for foam pockets but cuts the polygon vertex count drastically.
+  const arcTol = 0.25 * SCALE;
 
   const inputPath = points.map(p => ({
     X: Math.round(p[0] * SCALE),
@@ -624,7 +629,18 @@ function machinableContour(points, toolRadiusMm) {
   co2.Execute(outset, r);
   if (!outset || outset.length === 0) return [];
 
-  return outset.map(path => path.map(pt => [pt.X / SCALE, pt.Y / SCALE]));
+  // Drop near-collinear and near-coincident vertices. Tolerance proportional
+  // to tool radius — features below 1% of tool radius are noise the bit
+  // can't resolve anyway. Keeps pocket-gen well-behaved on complex inputs.
+  const cleanTol = Math.max(50, 0.01 * r); // ≥ 0.05 mm in scaled units
+  let cleaned = outset;
+  if (ClipperLib.Clipper && ClipperLib.Clipper.CleanPolygons) {
+    cleaned = ClipperLib.Clipper.CleanPolygons(outset, cleanTol) || outset;
+  }
+
+  return cleaned
+    .filter(path => path && path.length >= 3)
+    .map(path => path.map(pt => [pt.X / SCALE, pt.Y / SCALE]));
 }
 
 function readPocketParams() {
@@ -689,15 +705,19 @@ async function runToolpath() {
     const machinableRegions = []; // for preview: post-morphology boundaries
     let droppedCount = 0;
     let pocketIdx = 0;
+    let originalVertexCount = 0;
+    let machinableVertexCount = 0;
 
     for (let i = 0; i < kept.length; i++) {
       const c = kept[i];
+      originalVertexCount += c.points.length;
       const regions = machinableContour(c.points, p.dia / 2);
       if (regions.length === 0) {
         droppedCount++;
         moves.push({ type: 'comment', text: `Contour ${i + 1} skipped — narrower than tool everywhere` });
         continue;
       }
+      for (const region of regions) machinableVertexCount += region.length;
       for (let r = 0; r < regions.length; r++) {
         pocketIdx++;
         const region = regions[r];
@@ -728,6 +748,7 @@ async function runToolpath() {
     $('toolpathInfo').classList.remove('hidden');
     let info =
       `Pockets:    ${pocketIdx} (from ${kept.length} contour${kept.length > 1 ? 's' : ''})\n` +
+      `Vertices:   ${originalVertexCount} → ${machinableVertexCount} (after tool-radius filter)\n` +
       `Tool ⌀:    ${p.dia} mm\n` +
       `Depth:     ${p.totalDepth} mm in ${passes} pass${passes > 1 ? 'es' : ''}\n` +
       `Stepover:  ${p.stepoverPct}% (${(p.dia * p.stepoverPct / 100).toFixed(2)} mm)\n` +

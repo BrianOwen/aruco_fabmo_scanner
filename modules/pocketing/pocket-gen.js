@@ -125,10 +125,16 @@ function findSelfIntersections(ring) {
  * on any that still self-intersect.
  */
 function splitToSimple(ring, depth) {
-  if (depth > 20) return [ring]; // safety limit
+  if (depth > 12) return [ring]; // safety limit (was 20 — too generous for
+                                 // pathologically self-intersecting offsets
+                                 // from complex traced silhouettes)
 
   const crossings = findSelfIntersections(ring);
   if (crossings.length === 0) return [ring]; // already simple
+  // Crossing-count guard: each crossing spawns 2 candidates per level, so
+  // exponential growth blows up fast. Many crossings = degenerate input;
+  // bail out and let upstream cleaning fix it.
+  if (crossings.length > 32) return [ring];
 
   const n = ring.length;
   const candidates = [];
