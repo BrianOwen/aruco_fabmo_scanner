@@ -671,6 +671,12 @@ function totalFeedDistanceMm(moves) {
   return dist;
 }
 
+// Yield to the browser so DOM updates render before we hand control
+// back to a synchronous compute.
+function repaint() {
+  return new Promise(resolve => requestAnimationFrame(() => resolve()));
+}
+
 async function runToolpath() {
   if (!state.trace) return;
   const p = readPocketParams();
@@ -693,6 +699,16 @@ async function runToolpath() {
     return;
   }
 
+  // Show progress immediately so the user sees something even if a single
+  // pocket compute is slow. Each per-contour update yields to repaint.
+  $('toolpathInfo').classList.remove('hidden');
+  const log = [];
+  log.push(`ClipperLib: ${typeof ClipperLib === 'undefined' ? 'NOT LOADED — morphology disabled' : 'ready'}`);
+  log.push(`Tool ⌀ ${p.dia} mm, depth ${p.totalDepth}/${p.depthPerPass} mm`);
+  log.push(`Generating ${kept.length} pocket(s)…`);
+  $('toolpathInfo').textContent = log.join('\n');
+  await repaint();
+
   try {
     const tool = {
       diameter: p.dia,
@@ -711,13 +727,25 @@ async function runToolpath() {
     for (let i = 0; i < kept.length; i++) {
       const c = kept[i];
       originalVertexCount += c.points.length;
+
+      log.push(`Contour ${i + 1}: morphology on ${c.points.length} verts…`);
+      $('toolpathInfo').textContent = log.join('\n');
+      await repaint();
+
       const regions = machinableContour(c.points, p.dia / 2);
       if (regions.length === 0) {
+        log[log.length - 1] = `Contour ${i + 1}: ${c.points.length} verts → DROPPED (narrower than tool)`;
+        $('toolpathInfo').textContent = log.join('\n');
+        await repaint();
         droppedCount++;
         moves.push({ type: 'comment', text: `Contour ${i + 1} skipped — narrower than tool everywhere` });
         continue;
       }
+      const totalRegionVerts = regions.reduce((s, r) => s + r.length, 0);
       for (const region of regions) machinableVertexCount += region.length;
+      log[log.length - 1] = `Contour ${i + 1}: ${c.points.length} → ${totalRegionVerts} verts (${regions.length} region${regions.length > 1 ? 's' : ''}). Pocketing…`;
+      $('toolpathInfo').textContent = log.join('\n');
+      await repaint();
       for (let r = 0; r < regions.length; r++) {
         pocketIdx++;
         const region = regions[r];
@@ -728,13 +756,18 @@ async function runToolpath() {
           ? `Pocket ${pocketIdx} (contour ${i + 1}, region ${r + 1}/${regions.length})`
           : `Pocket ${pocketIdx} (contour ${i + 1})`;
         moves.push({ type: 'comment', text: label });
+        const t0 = performance.now();
         const result = generateContourPocket(
           boundary, edgeTypes, tool, p.totalDepth, p.depthPerPass, p.stepoverPct, p.safeZ,
         );
+        const ms = (performance.now() - t0).toFixed(0);
         // Loop, not spread — `arr.push(...big)` blows the stack when the
         // pocket has tens of thousands of moves (engine arg limit).
         for (const m of result.moves) moves.push(m);
         for (const c2 of result.contours) offsetContours.push(c2);
+        log[log.length - 1] += ` ✓ ${result.moves.length} moves (${ms} ms)`;
+        $('toolpathInfo').textContent = log.join('\n');
+        await repaint();
       }
     }
     moves.push({ type: 'rapid', z: p.safeZ });
