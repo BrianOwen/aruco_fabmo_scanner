@@ -80,7 +80,7 @@
       <div class="sb-brand">
         <a href="/"><img src="../ui_testbed/SBLogo Crop.png" alt="ShopBot Labs" class="sidebar-logo sb-brand-logo"></a>
         <span class="sb-brand-name">ArUco Scanner</span>
-        <span class="app-version">v0.21</span>
+        <span class="app-version">v0.22</span>
       </div>
     </div>
 
@@ -255,12 +255,15 @@
           <span>mm</span>
         </div>
       </div>
+      <div class="button-row">
+        <button id="generatePocketBtn" class="sb-btn-action">Generate Pocket</button>
+      </div>
       <div id="toolpathInfo" class="info-block hidden"></div>
       <div class="button-row">
         <button id="downloadSbpBtn" class="sb-btn-output" disabled>Download .sbp</button>
         <button id="downloadGcodeBtn" class="sb-btn-output" disabled>Download .gcode</button>
       </div>
-      <p class="sb-hint">Contour-parallel pocket clearing (from <code>pocket_strategy</code>).</p>
+      <p class="sb-hint">Contour-parallel pocket clearing (from <code>pocket_strategy</code>). Generation is on-demand; click after changing params.</p>
     </section>
   </div>
 

@@ -154,12 +154,15 @@ function splitToSimple(ring, depth) {
   }
 
   // Recurse on each candidate — simple ones return as-is,
-  // complex ones get split further
+  // complex ones get split further. Use a loop instead of `push(...arr)`
+  // so a deeply-recursing pathological input can't blow the stack via
+  // the engine's variadic argument limit.
   const results = [];
   for (const sub of candidates) {
     if (sub.length < 3) continue;
     if (Math.abs(signedArea(sub)) < 1e-6) continue;
-    results.push(...splitToSimple(sub, depth + 1));
+    const subResults = splitToSimple(sub, depth + 1);
+    for (const r of subResults) results.push(r);
   }
   return results;
 }

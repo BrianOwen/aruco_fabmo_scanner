@@ -269,10 +269,12 @@ function handleTraceClick(e) {
   c.kept = c.kept === false; // toggle (false → true, anything else → false)
 
   drawTraceOverlay();
+  // Don't auto-run pocket gen on click — invalidate any existing
+  // toolpath since the kept set changed.
+  invalidateToolpath();
   drawPreview();
   updateTraceInfo();
   $('downloadSvgBtn').disabled = keptContours().length === 0;
-  runToolpath();
 }
 
 function updateTraceInfo() {
@@ -538,7 +540,9 @@ async function runTrace() {
     $('traceInfo').classList.remove('hidden');
     updateTraceInfo();
     $('downloadSvgBtn').disabled = keptContours().length === 0;
-    await runToolpath();
+    // Pocket generation is on-demand now (heavy compute) — invalidate
+    // any previous result so the preview doesn't show a stale toolpath.
+    invalidateToolpath();
   } catch (err) {
     console.error(err);
     $('traceInfo').classList.remove('hidden');
@@ -555,11 +559,13 @@ async function runTrace() {
 
 // --- Toolpath ------------------------------------------------------------
 
-let toolpathDebounceTimer = null;
-
-function scheduleToolpath() {
-  clearTimeout(toolpathDebounceTimer);
-  toolpathDebounceTimer = setTimeout(runToolpath, 120);
+function invalidateToolpath() {
+  state.toolpath = null;
+  $('downloadSbpBtn').disabled = true;
+  $('downloadGcodeBtn').disabled = true;
+  $('toolpathInfo').classList.add('hidden');
+  // Redraw preview so the toolpath layer disappears immediately.
+  if (state.trace) drawPreview();
 }
 
 function readPocketParams() {
@@ -629,8 +635,10 @@ async function runToolpath() {
       const result = generateContourPocket(
         boundary, edgeTypes, tool, p.totalDepth, p.depthPerPass, p.stepoverPct, p.safeZ,
       );
-      moves.push(...result.moves);
-      offsetContours.push(...result.contours);
+      // Loop, not spread — `arr.push(...big)` blows the stack when the
+      // pocket has tens of thousands of moves (engine arg limit).
+      for (const m of result.moves) moves.push(m);
+      for (const c2 of result.contours) offsetContours.push(c2);
     }
     moves.push({ type: 'rapid', z: p.safeZ });
 
@@ -927,9 +935,13 @@ function wireTraceControls() {
   $('downloadSvgBtn').addEventListener('click', downloadSvg);
   $('downloadSbpBtn').addEventListener('click', downloadSbp);
   $('downloadGcodeBtn').addEventListener('click', downloadGcode);
+  $('generatePocketBtn').addEventListener('click', runToolpath);
+  // Pocket params don't auto-trigger generation any more; clicking
+  // Generate is the explicit step. Changes do invalidate the previous
+  // result so the preview doesn't show a stale toolpath.
   for (const id of ['toolDiameterMm', 'totalDepthMm', 'depthPerPassMm', 'stepoverPct',
                     'feedRate', 'plungeRate', 'safeZMm']) {
-    $(id).addEventListener('input', scheduleToolpath);
+    $(id).addEventListener('input', invalidateToolpath);
   }
 }
 
